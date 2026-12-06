@@ -1150,6 +1150,41 @@ async def extract_series_catalog(
             rating=getattr(post, "rating", "") or "",
         )
 
+    from core.animeyt import (
+        build_animeyt_series_catalog,
+        clear_animeyt_cache,
+        fetch_animeyt_post,
+        is_animeyt_url,
+        parse_animeyt_url,
+    )
+
+    if is_animeyt_url(url):
+        ayt_kind, _ = parse_animeyt_url(url)
+        if ayt_kind in {"anime", "episodio", "capitulo"}:
+            return None
+        if force_playwright:
+            clear_animeyt_cache()
+        try:
+            ayt_post = await asyncio.wait_for(
+                fetch_animeyt_post(url, follow_single_movie=False),
+                timeout=_EXTRACT_CATALOG_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "extract_series_catalog agotó %.1fs en AnimeYT (%s).",
+                _EXTRACT_CATALOG_TIMEOUT_SEC,
+                url[:60],
+            )
+            return None
+        if not ayt_post or not ayt_post.episodes:
+            return None
+        ayt_cat = build_animeyt_series_catalog(ayt_post)
+        if ayt_cat is None:
+            return None
+        ayt_cat.poster_url = getattr(ayt_post, "poster_url", "") or ""
+        ayt_cat.overview = getattr(ayt_post, "overview", "") or ""
+        return ayt_cat
+
     state: dict[str, Any] = {
         "disp_title": "",
         "series_url": url,

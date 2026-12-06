@@ -51,6 +51,7 @@ try:
         build_animeyt_series_catalog,
         fetch_animeyt_post,
         is_animeyt_url,
+        parse_animeyt_url,
         search_animeyt,
     )
 except ImportError:
@@ -60,6 +61,8 @@ except ImportError:
     search_animeyt = None  # type: ignore
     def is_animeyt_url(url: str) -> bool:  # type: ignore
         return False
+    def parse_animeyt_url(url: str) -> tuple[str, str]:  # type: ignore
+        return "", ""
 from core.database import Database, make_canonical_item_key
 from core.error_classify import HostLinkError
 from core.ffmpeg_engine import CompressionOptions
@@ -1439,6 +1442,24 @@ def register_user_handlers(
                         )
                         return
 
+                if (
+                    ayt_post is not None
+                    and ayt_post.post_type == "tv"
+                    and not ayt_post.episodes
+                    and not ayt_post.player_sources
+                    and not ayt_post.downloads
+                ):
+                    await safe_edit_text(
+                        wait,
+                        f"📺 **Serie sin capítulos ni enlaces en AnimeYT**\n"
+                        f"`{DIVIDER}`\n"
+                        f"├ **Título:** `{safe_code(ayt_post.title, 56, fallback='Anime')}`\n"
+                        f"├ **Estado:** `AnimeYT aún no tiene episodios ni reproductores publicados para esta ficha.`\n"
+                        f"└ Prueba buscarla en **CompucaliTV** (`/buscar`) o inténtalo más tarde.",
+                        disable_web_page_preview=True,
+                    )
+                    return
+
         try:
             probe: UrlProbeResult = await probe_url_info(url, config.bin_dir)
         except HostLinkError as exc:
@@ -1475,7 +1496,9 @@ def register_user_handlers(
             and not probe.rescued_by_playwright
             and not is_torrent_url(url)
         ):
-            if not likely_series:
+            if not likely_series and not (
+                is_animeyt_url(url) and parse_animeyt_url(url)[0] in {"anime", "episodio", "capitulo"}
+            ):
                 with contextlib.suppress(Exception):
                     catalog = await extract_series_catalog(url, bin_dir=config.bin_dir)
                     if catalog and catalog.total_episodes > 1:

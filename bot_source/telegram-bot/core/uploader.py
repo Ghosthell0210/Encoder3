@@ -39,14 +39,23 @@ try:
     from core.animeyt import (
         fetch_animeyt_post,
         is_animeyt_url,
+        is_direct_animeyt_player_url,
+        is_mytsumi_url,
+        plan_animeyt_download_candidates,
         rank_animeyt_sources,
     )
 except ImportError:
     fetch_animeyt_post = None  # type: ignore
     def is_animeyt_url(url: str) -> bool:  # type: ignore
         return False
+    def is_mytsumi_url(url: str) -> bool:  # type: ignore
+        return False
+    def is_direct_animeyt_player_url(*args: Any, **kwargs: Any) -> bool:  # type: ignore
+        return False
     def rank_animeyt_sources(*args: Any, **kwargs: Any) -> tuple[list[str], list[str], list[str]]:  # type: ignore
         return [], [], []
+    def plan_animeyt_download_candidates(*args: Any, **kwargs: Any) -> list[tuple[str, str]]:  # type: ignore
+        return []
 from core import net_guard
 from core.error_classify import HostLinkError, classify_download_error
 from core.ffmpeg_bootstrap import (
@@ -2128,7 +2137,11 @@ async def _run_ytdlp_download(
         rc = await proc.wait()
         if rc == 0:
             files = sorted(
-                (p for p in dest_dir.iterdir() if p.is_file() and p.name != "cookies.txt"),
+                (
+                    p
+                    for p in dest_dir.iterdir()
+                    if p.is_file() and p.name not in {"cookies.txt", "cookies_ayt.txt", "cookies_ccv.txt"}
+                ),
                 key=lambda p: p.stat().st_size,
                 reverse=True,
             )
@@ -2648,19 +2661,28 @@ async def download_from_url(
         ayt_post = await fetch_animeyt_post(url)
         if ayt_post is not None:
             filename_hint = filename_hint or f"{ayt_post.title}.mp4"
-            embeds, host_urls, _ = rank_animeyt_sources(
+            planned_candidates = plan_animeyt_download_candidates(
                 ayt_post,
                 max_height=max_height,
                 audio_lang=audio_lang,
             )
-            host_urls = sort_urls_by_host_health(host_urls)
             ytdlp_ayt = await asyncio.to_thread(ensure_ytdlp, bin_dir)
             ayt_errs: list[str] = []
 
             async def _try_ayt_sniff_target(target_u: str, referer_u: str) -> Path | None:
                 try:
-                    inner = await sniff_web_media(target_u, bin_dir=bin_dir, timeout_sec=28.0)
-                    inner_hdrs = {**extra_headers, **inner.headers, "Referer": referer_u}
+                    sniff_target = target_u
+                    if (
+                        is_mytsumi_url(sniff_target)
+                        and "container.php" in urlparse(sniff_target).path.lower()
+                        and "open=" not in sniff_target.lower()
+                    ):
+                        sep = "&" if "?" in sniff_target else "?"
+                        sniff_target = f"{sniff_target}{sep}open=1"
+                    inner = await sniff_web_media(sniff_target, bin_dir=bin_dir, timeout_sec=28.0)
+                    inner_hdrs = {**extra_headers, **inner.headers}
+                    if not any(k.lower() == "referer" for k in inner.headers):
+                        inner_hdrs["Referer"] = referer_u
                     inner_ck = write_netscape_cookies(inner.cookies, dest_dir / "cookies_ayt.txt") if inner.cookies else None
                     sorted_inner = await _sort_candidates_by_resolution_and_size(
                         inner.media_urls, max_height=max_height, headers=inner_hdrs
@@ -2713,6 +2735,22 @@ async def download_from_url(
                         ayt_errs.append(str(exc)[:120])
                         return None
                 emb_hdrs = {**extra_headers, "Referer": ayt_post.url}
+                if is_direct_animeyt_player_url(embed_u, ayt_post):
+                    try:
+                        direct_u = _validate_external_url(embed_u)
+                        ext_p = Path(urlparse(direct_u).path).suffix.lower()
+                        if ext_p not in {".mp4", ".mkv", ".webm", ".mov", ".m4v"}:
+                            ext_p = ".mp4"
+                        out_fn = f"{Path(filename_hint).stem or 'animeyt'}{ext_p}"
+                        out_p = await _stream_direct_http_or_curl(
+                            direct_u, dest_dir / out_fn, emb_hdrs, cancel_event, 0, on_progress
+                        )
+                        if out_p is not None and out_p.is_file():
+                            return out_p
+                    except (JobCancelledError, ValueError):
+                        raise
+                    except Exception as exc:
+                        ayt_errs.append(str(exc)[:120])
                 if ytdlp_ayt:
                     for imp in (False, True) if has_curl_cffi() else (False,):
                         rc_e, f_e, err_e = await _run_ytdlp_download(
@@ -2754,12 +2792,35 @@ async def download_from_url(
                     ayt_errs.append(str(exc)[:120])
                     return None
 
-            for h_u in host_urls[:6]:
-                res = await _try_ayt_host(h_u)
-                if res is not None:
-                    return _apply_curated_filename(res, ayt_post.title, filename_hint)
-            for e_u in embeds[:6]:
-                res = await _try_ayt_embed(e_u)
+            # Reordenar rachas consecutivas de hosts según salud de servidor manteniendo presupuesto de resolución
+            ordered_candidates: list[tuple[str, str]] = []
+            idx_c = 0
+            while idx_c < len(planned_candidates):
+                kind_c = planned_candidates[idx_c][0]
+                if kind_c == "host":
+                    host_chunk: list[str] = []
+                    while idx_c < len(planned_candidates) and planned_candidates[idx_c][0] == "host":
+                        host_chunk.append(planned_candidates[idx_c][1])
+                        idx_c += 1
+                    for sorted_hu in sort_urls_by_host_health(host_chunk):
+                        ordered_candidates.append(("host", sorted_hu))
+                else:
+                    ordered_candidates.append(planned_candidates[idx_c])
+                    idx_c += 1
+
+            hosts_tried = 0
+            embeds_tried = 0
+            for cand_kind, cand_u in ordered_candidates:
+                if cand_kind == "host":
+                    if hosts_tried >= 6:
+                        continue
+                    hosts_tried += 1
+                    res = await _try_ayt_host(cand_u)
+                else:
+                    if embeds_tried >= 6:
+                        continue
+                    embeds_tried += 1
+                    res = await _try_ayt_embed(cand_u)
                 if res is not None:
                     return _apply_curated_filename(res, ayt_post.title, filename_hint)
 

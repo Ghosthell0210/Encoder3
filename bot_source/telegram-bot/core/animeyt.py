@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from dataclasses import dataclass, field
 import hashlib
+import html as _html
 import json
 import logging
 import re
@@ -12,7 +14,7 @@ import time
 import unicodedata
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
 import aiohttp
 
@@ -114,6 +116,7 @@ class AnimeYTPlayerSource:
     label: str = ""
     audio_lang: str = ""
     audio_label: str = ""
+    is_direct: bool = False
 
 
 @dataclass(slots=True)
@@ -255,6 +258,22 @@ def _normalize_audio_lang(raw: str) -> tuple[str, str]:
     if "sub" in low or "jap" in low:
         return "sub", _AUDIO_LANG_LABELS["sub"]
     return low[:12], (raw or "").strip()[:24]
+
+
+def _is_direct_video_url(url: str) -> bool:
+    path_low = urlparse((url or "").strip()).path.lower()
+    return any(path_low.endswith(ext) for ext in (".mp4", ".mkv", ".webm", ".mov", ".m4v"))
+
+
+def is_direct_animeyt_player_url(url: str, post: AnimeYTPost | None = None) -> bool:
+    norm = (url or "").strip()
+    if not norm:
+        return False
+    if post is not None:
+        for ps in post.player_sources:
+            if ps.url == norm and ps.is_direct:
+                return True
+    return _is_direct_video_url(norm)
 
 
 async def _fetch_text_http(url: str, *, referer: str = f"{ANIMEYT_BASE}/", timeout_sec: float = 18.0) -> str:
@@ -449,6 +468,68 @@ class _AnimeYTSearchHTMLParser(HTMLParser):
             self._p_parts.append(data)
 
 
+def _parse_animeyt_json_search(raw_json: str) -> list[AnimeYTSearchResult]:
+    txt = (raw_json or "").strip()
+    if not txt or txt.startswith("<"):
+        return []
+    try:
+        payload = json.loads(txt)
+    except ValueError:
+        return []
+
+    rows: list[Any] = []
+    if isinstance(payload, list):
+        rows = payload
+    elif isinstance(payload, dict):
+        for key in ("items", "results", "data"):
+            cand = payload.get(key)
+            if isinstance(cand, list):
+                rows = cand
+                break
+
+    out: list[AnimeYTSearchResult] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        item_url = _clean_url_attr(str(item.get("url") or item.get("link") or ""))
+        if not item_url or not is_animeyt_url(item_url):
+            continue
+        raw_title = str(item.get("title") or "").strip()
+        title = " ".join(_html.unescape(raw_title).split()).strip()
+        if not title:
+            continue
+        segs = [s for s in urlparse(item_url).path.split("/") if s]
+        slug = segs[-1] if segs else ""
+        raw_type = _strip_accents(str(item.get("type") or "")).lower()
+        if "pelicula" in raw_type or "movie" in raw_type or (segs and segs[0].lower() == "pelicula"):
+            ptype = "pelicula"
+        elif "tv" in raw_type or "serie" in raw_type or (segs and segs[0].lower() == "tv"):
+            ptype = "tv"
+        elif len(segs) >= 2 and segs[1].lower() == "anime":
+            ptype = "episode"
+        else:
+            ptype = ""
+        meta_blob = f"{title} {item.get('year') or ''} {item.get('season') or ''} {item.get('status') or ''}"
+        m_year = re.search(r"\b((?:19|20)\d{2})\b", meta_blob)
+        year = m_year.group(1) if m_year else ""
+        pid = str(item.get("id") or "").strip() or _stable_post_id(item_url, segs)
+        poster = _clean_url_attr(str(item.get("image") or item.get("poster") or ""))
+        rating = str(item.get("rating") or "").strip()
+        out.append(
+            AnimeYTSearchResult(
+                post_id=pid,
+                title=title,
+                slug=slug,
+                url=item_url,
+                year=year,
+                rating=rating,
+                poster_url=poster,
+                post_type=ptype,
+            )
+        )
+    return out
+
+
 async def search_animeyt(query: str, limit: int = 12) -> list[AnimeYTSearchResult]:
     clean_q = " ".join(query.split()).strip()
     if not clean_q:
@@ -458,18 +539,24 @@ async def search_animeyt(query: str, limit: int = 12) -> list[AnimeYTSearchResul
     if cached and (time.monotonic() - cached[0]) <= _SEARCH_TTL_SEC:
         return cached[1][:limit]
 
-    search_url = f"{ANIMEYT_BASE}/?{urlencode({'s': clean_q})}"
-    html = await _fetch_text_http(search_url, referer=f"{ANIMEYT_BASE}/")
-    if not html:
-        return []
+    parsed_results: list[AnimeYTSearchResult] = []
+    json_url = f"{ANIMEYT_BASE}/wp-json/aniyt/v1/catalog/search?{urlencode({'q': clean_q})}"
+    raw_json = await _fetch_text_http(json_url, referer=f"{ANIMEYT_BASE}/", timeout_sec=12.0)
+    if raw_json:
+        parsed_results = _parse_animeyt_json_search(raw_json)
 
-    parser = _AnimeYTSearchHTMLParser()
-    parser.feed(html)
-    parser.close()
+    if not parsed_results:
+        search_url = f"{ANIMEYT_BASE}/?{urlencode({'s': clean_q})}"
+        html = await _fetch_text_http(search_url, referer=f"{ANIMEYT_BASE}/")
+        if html:
+            parser = _AnimeYTSearchHTMLParser()
+            parser.feed(html)
+            parser.close()
+            parsed_results = parser.results
 
     seen: set[str] = set()
     unique: list[AnimeYTSearchResult] = []
-    for r in parser.results:
+    for r in parsed_results:
         norm_u = r.url.rstrip("/").lower()
         if norm_u not in seen:
             seen.add(norm_u)
@@ -483,7 +570,7 @@ async def search_animeyt(query: str, limit: int = 12) -> list[AnimeYTSearchResul
 
 
 class _AnimeYTPostHTMLParser(HTMLParser):
-    """Extrae título, iframes reales (con data-src), tarjetas de episodios y descargas directas."""
+    """Extrae título, iframes reales (con data-src y <template>), episodios y descargas con calidad."""
 
     def __init__(self, page_url: str) -> None:
         super().__init__(convert_charrefs=True)
@@ -519,13 +606,29 @@ class _AnimeYTPostHTMLParser(HTMLParser):
         self._ep_heading_parts: list[str] = []
 
         self._in_block_select = False
-        self._last_source_label = ""
-        self._pending_iframe_label = ""
+        self._in_source_btn = False
+        self._btn_index = ""
+        self._btn_label = ""
+        self._btn_text_parts: list[str] = []
+        self._source_meta_by_index: dict[str, tuple[str, str, str]] = {}
+        self._active_template_meta: tuple[str, str, str] | None = None
+        self._pending_iframe_meta: tuple[str, str, str] = ("", "", "")
+
+        self._soradd_depth = 0
+        self._soradd_audio: tuple[str, str] = ("", "")
+        self._soraurl_depth = 0
+        self._soraurl_quality = ""
+        self._soraurl_height = 0
+        self._in_sora_hdr = False
+        self._sora_hdr_parts: list[str] = []
+        self._in_a_tag = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         t = tag.lower()
         cls_low = attr_map.get("class", "").lower()
+        if self._in_source_btn:
+            self._btn_text_parts.append(" ")
 
         if t == "main":
             self._in_main = True
@@ -549,8 +652,38 @@ class _AnimeYTPostHTMLParser(HTMLParser):
                     self.overview = " ".join(m_content.split()).strip()[:320]
         elif t == "button":
             lbl = (attr_map.get("data-source-label") or "").strip()
-            if lbl:
-                self._pending_iframe_label = lbl
+            s_idx = (attr_map.get("data-source-index") or "").strip()
+            if lbl or s_idx:
+                self._in_source_btn = True
+                self._btn_index = s_idx
+                self._btn_label = lbl
+                self._btn_text_parts.clear()
+        elif t == "template":
+            t_idx = (attr_map.get("data-source-template") or "").strip()
+            if t_idx and t_idx in self._source_meta_by_index:
+                self._active_template_meta = self._source_meta_by_index[t_idx]
+        elif t == "div":
+            if "soraddlx" in cls_low:
+                self._soradd_depth += 1
+                if self._soradd_depth == 1:
+                    self._soradd_audio = ("", "")
+            elif self._soradd_depth > 0:
+                self._soradd_depth += 1
+
+            if "soraurlx" in cls_low:
+                self._soraurl_depth += 1
+                if self._soraurl_depth == 1:
+                    self._soraurl_quality = ""
+                    self._soraurl_height = 0
+            elif self._soraurl_depth > 0:
+                self._soraurl_depth += 1
+        elif (
+            (self._soraurl_depth > 0 or self._soradd_depth > 0)
+            and not self._in_a_tag
+            and t in {"strong", "b", "h3", "h4", "span"}
+        ):
+            self._in_sora_hdr = True
+            self._sora_hdr_parts.clear()
         elif t == "select" and attr_map.get("name", "").lower() == "ep_bloque":
             self._in_block_select = True
         elif t == "option" and self._in_block_select:
@@ -566,15 +699,24 @@ class _AnimeYTPostHTMLParser(HTMLParser):
                 if cleaned.startswith(("http://", "https://")):
                     cand_raw = cleaned
                     break
-            if cand_raw and cand_raw not in self._seen_iframes:
+            if cand_raw:
                 host = (urlparse(cand_raw).hostname or "").lower()
                 if not any(host == ig or host.endswith(f".{ig}") for ig in _IGNORED_EXTERNAL_HOSTS):
-                    self._seen_iframes.add(cand_raw)
-                    lbl = self._pending_iframe_label or "Embed"
-                    self._pending_iframe_label = ""
-                    self.player_sources.append(
-                        AnimeYTPlayerSource(url=cand_raw, quality="Embed", label=lbl)
-                    )
+                    lbl, audio_code, audio_lbl = self._active_template_meta or self._pending_iframe_meta
+                    self._pending_iframe_meta = ("", "", "")
+                    dedup_key = f"{audio_code}|{cand_raw}"
+                    if dedup_key not in self._seen_iframes:
+                        self._seen_iframes.add(dedup_key)
+                        self.player_sources.append(
+                            AnimeYTPlayerSource(
+                                url=cand_raw,
+                                quality="Embed",
+                                label=lbl or "Embed",
+                                audio_lang=audio_code,
+                                audio_label=audio_lbl,
+                                is_direct=_is_direct_video_url(cand_raw),
+                            )
+                        )
         elif t == "article" and ("aniyt-episode-card" in cls_low or "data-aniyt-episode-card" in attr_map):
             self._in_ep_card = True
             self._ep_card_url = ""
@@ -593,8 +735,11 @@ class _AnimeYTPostHTMLParser(HTMLParser):
                 self._in_ep_heading = True
                 self._ep_heading_parts.clear()
         elif t == "a" and self._in_aside_or_footer == 0:
+            self._in_a_tag = True
             href = _clean_url_attr(attr_map.get("href", ""), self.page_url)
             if not href.startswith(("http://", "https://")):
+                return
+            if "descarga.php" in urlparse(href).path.lower():
                 return
             host = (urlparse(href).hostname or "").lower()
             if any(host == ig or host.endswith(f".{ig}") for ig in _IGNORED_EXTERNAL_HOSTS):
@@ -608,16 +753,26 @@ class _AnimeYTPostHTMLParser(HTMLParser):
                 return
 
             fhost = identify_file_host(href)
-            if fhost and href not in self._seen_downloads:
-                self._seen_downloads.add(href)
-                self.downloads.append(
-                    AnimeYTDownloadSource(
-                        url=href,
-                        quality=attr_map.get("class", "HD"),
-                        provider=fhost,
-                        height=_parse_resolution_height(attr_map.get("title", "") or href),
+            if fhost:
+                audio_code, audio_lbl = self._soradd_audio
+                dedup_dl = f"{audio_code}|{href}"
+                if dedup_dl not in self._seen_downloads:
+                    self._seen_downloads.add(dedup_dl)
+                    h_val = (
+                        self._soraurl_height
+                        or _parse_resolution_height(attr_map.get("title", "") or href)
                     )
-                )
+                    q_val = self._soraurl_quality or (f"{h_val}p" if h_val else attr_map.get("class", "HD"))
+                    self.downloads.append(
+                        AnimeYTDownloadSource(
+                            url=href,
+                            quality=q_val,
+                            provider=fhost,
+                            height=h_val,
+                            audio_lang=audio_code,
+                            audio_label=audio_lbl,
+                        )
+                    )
 
     def _maybe_add_episode_link(self, href: str, title_hint: str = "", code_hint: str = "") -> None:
         norm_u = href.rstrip("/").lower()
@@ -648,10 +803,56 @@ class _AnimeYTPostHTMLParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
+        if self._in_source_btn and t != "button":
+            self._btn_text_parts.append(" ")
         if t == "main":
             self._in_main = False
         elif t in {"aside", "footer", "nav"} and self._in_aside_or_footer > 0:
             self._in_aside_or_footer -= 1
+        elif t == "a":
+            self._in_a_tag = False
+        elif t == "button" and self._in_source_btn:
+            self._in_source_btn = False
+            btn_txt = " ".join("".join(self._btn_text_parts).split()).strip()
+            a_code, a_lbl = ("", "")
+            norm_btn = _strip_accents(btn_txt).lower()
+            for tok_re, code_key in (
+                (r"\bsub\b|\bjap\b|subtitulado", "sub"),
+                (r"\blat\b|latino", "lat"),
+                (r"\bcast\b|castellano", "cast"),
+            ):
+                if re.search(tok_re, norm_btn):
+                    a_code, a_lbl = code_key, _AUDIO_LANG_LABELS[code_key]
+                    break
+            lbl_final = self._btn_label or btn_txt or "Embed"
+            meta = (lbl_final, a_code, a_lbl)
+            if self._btn_index:
+                self._source_meta_by_index[self._btn_index] = meta
+            self._pending_iframe_meta = meta
+        elif t == "template":
+            self._active_template_meta = None
+        elif t == "div":
+            if self._soraurl_depth > 0:
+                self._soraurl_depth -= 1
+                if self._soraurl_depth == 0:
+                    self._soraurl_quality = ""
+                    self._soraurl_height = 0
+            if self._soradd_depth > 0:
+                self._soradd_depth -= 1
+                if self._soradd_depth == 0:
+                    self._soradd_audio = ("", "")
+        elif self._in_sora_hdr and t in {"strong", "b", "h3", "h4", "span"}:
+            self._in_sora_hdr = False
+            txt = " ".join("".join(self._sora_hdr_parts).split()).strip()
+            if txt:
+                h_parsed = _parse_resolution_height(txt)
+                if self._soraurl_depth > 0 and h_parsed > 0:
+                    self._soraurl_quality = txt
+                    self._soraurl_height = h_parsed
+                elif self._soradd_depth > 0 and self._soraurl_depth == 0:
+                    ac, al = _normalize_audio_lang(txt)
+                    if ac in {"sub", "lat", "cast"}:
+                        self._soradd_audio = (ac, al)
         elif t == "h1" and self._in_h1:
             self._in_h1 = False
             txt = " ".join("".join(self._h1_parts).split()).strip()
@@ -689,6 +890,10 @@ class _AnimeYTPostHTMLParser(HTMLParser):
             self._ep_code_parts.append(data)
         if self._in_ep_heading:
             self._ep_heading_parts.append(data)
+        if self._in_source_btn:
+            self._btn_text_parts.append(data)
+        if self._in_sora_hdr:
+            self._sora_hdr_parts.append(data)
 
 
 def _decode_js_assignment(html_text: str, var_name: str, expected_type: type) -> Any:
@@ -709,17 +914,19 @@ def _decode_js_assignment(html_text: str, var_name: str, expected_type: type) ->
 
 
 def parse_mytsumi_multi_links(html_text: str, multi_url: str) -> list[tuple[str, str, str]]:
-    """Devuelve lista ordenada de (audio_lang, audio_label, contenedor_url) desde multi.php."""
+    """Devuelve lista ordenada de (audio_lang, audio_label, container_url) desde multi.php."""
     found: dict[str, tuple[str, str, str]] = {}
 
     for m in re.finditer(
-        r'<a[^>]+href=["\']([^"\']*contenedor\.php[^"\']*)["\'][^>]*>(.*?)</a>',
+        r'<a[^>]+href=["\']([^"\']*(?:contenedor|container)\.php[^"\']*)["\'][^>]*>(.*?)</a>',
         html_text or "",
         re.IGNORECASE | re.DOTALL,
     ):
         c_url = _clean_url_attr(m.group(1), multi_url)
         inner_txt = re.sub(r"<[^>]+>", " ", m.group(2))
         lang_code, lang_lbl = _normalize_audio_lang(inner_txt)
+        if not lang_code and c_url:
+            lang_code, lang_lbl = _infer_audio_from_mytsumi_url(c_url)
         if c_url and lang_code and lang_code not in found:
             found[lang_code] = (lang_code, lang_lbl, c_url)
 
@@ -733,15 +940,224 @@ def parse_mytsumi_multi_links(html_text: str, multi_url: str) -> list[tuple[str,
     return sorted(found.values(), key=lambda item: _AUDIO_LANG_ORDER.get(item[0], 99))
 
 
+def _infer_audio_from_mytsumi_url(url: str) -> tuple[str, str]:
+    qs = parse_qs(urlparse(url).query)
+    for key in ("lang", "only", "audio"):
+        raw = (qs.get(key) or [""])[0].strip()
+        if raw:
+            code, lbl = _normalize_audio_lang(raw)
+            if code in {"sub", "lat", "cast"}:
+                return code, lbl
+    return "", ""
+
+
+def _ensure_container_open_param(url: str) -> str:
+    parsed = urlparse(url)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    if "open" not in qs:
+        qs["open"] = ["1"]
+    return urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
+
+
+def _decode_b64_url(raw_b64: str, base_url: str) -> str:
+    cleaned = re.sub(r"\s+", "", raw_b64 or "")
+    if not cleaned:
+        return ""
+    padded = cleaned + "=" * ((4 - len(cleaned) % 4) % 4)
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            decoded = decoder(padded.encode("ascii")).decode("utf-8", errors="ignore").strip()
+        except Exception:
+            continue
+        candidate = _clean_url_attr(decoded, base_url)
+        if candidate.startswith(("http://", "https://")):
+            return candidate
+    return ""
+
+
+def _extract_options_target_url(html_text: str, page_url: str) -> str:
+    """Decodifica azakuEncodedURL (Base64), atob(), location o iframe en mytsumi options.php."""
+    txt = html_text or ""
+    m_azaku = re.search(
+        r"\b(?:azakuEncodedURL|encodedURL|targetURL)\s*=\s*[\"']([A-Za-z0-9+/=_-]{8,})[\"']",
+        txt,
+        re.IGNORECASE,
+    )
+    if m_azaku:
+        cand = _decode_b64_url(m_azaku.group(1), page_url)
+        if cand:
+            return cand
+
+    for m_atob in re.finditer(r"atob\(\s*[\"']([A-Za-z0-9+/=_-]{12,})[\"']\s*\)", txt):
+        cand = _decode_b64_url(m_atob.group(1), page_url)
+        if cand:
+            return cand
+
+    m_loc = re.search(
+        r"(?:window\.)?location(?:\.href|\.replace)?\s*(?:=|\()\s*[\"']([^\"']+)[\"']",
+        txt,
+        re.IGNORECASE,
+    )
+    if m_loc:
+        cand = _clean_url_attr(m_loc.group(1), page_url)
+        if cand.startswith(("http://", "https://")) and cand.rstrip("/") != page_url.rstrip("/"):
+            return cand
+
+    m_meta = re.search(
+        r'<meta[^>]+http-equiv=["\']refresh["\'][^>]+content=["\'][^"\']*url=([^"\'>;\s]+)',
+        txt,
+        re.IGNORECASE,
+    )
+    if m_meta:
+        cand = _clean_url_attr(m_meta.group(1), page_url)
+        if cand.startswith(("http://", "https://")):
+            return cand
+
+    for m_ifr in re.finditer(
+        r'<iframe[^>]+(?:data-src|src)=["\']([^"\']+)["\']',
+        txt,
+        re.IGNORECASE,
+    ):
+        cand = _clean_url_attr(m_ifr.group(1), page_url)
+        if not cand.startswith(("http://", "https://")):
+            continue
+        host = (urlparse(cand).hostname or "").lower()
+        if not any(host == ig or host.endswith(f".{ig}") for ig in _IGNORED_EXTERNAL_HOSTS):
+            return cand
+    return ""
+
+
+class _MytsumiContainerDOMParser(HTMLParser):
+    """Parser DOM para mytsumi container.php?open=1 (botones de reproductores y paneles de descarga)."""
+
+    def __init__(self, page_url: str, audio_lang: str = "", audio_label: str = "") -> None:
+        super().__init__(convert_charrefs=True)
+        self.page_url = page_url
+        self.audio_lang = audio_lang
+        self.audio_label = audio_label
+        self.is_intro = False
+        self.intro_play_url = ""
+        self.players: list[AnimeYTPlayerSource] = []
+        self.downloads: list[AnimeYTDownloadSource] = []
+
+        self._dl_panel_depth = 0
+        self._dl_panel_quality = ""
+        self._in_player_btn = False
+        self._pending_player: dict[str, str] | None = None
+        self._btn_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        t = tag.lower()
+        cls_low = attr_map.get("class", "").lower()
+
+        if attr_map.get("data-mode", "").lower() == "intro":
+            self.is_intro = True
+
+        if t == "a" and attr_map.get("id", "").lower() == "mytsumi-intro-play":
+            intro_u = _clean_url_attr(attr_map.get("href", ""), self.page_url)
+            if intro_u:
+                self.intro_play_url = intro_u
+            self.is_intro = True
+            return
+
+        if t == "button" and attr_map.get("data-player-url"):
+            self._in_player_btn = True
+            self._btn_parts.clear()
+            self._pending_player = attr_map
+            return
+
+        if t == "div":
+            if "mytsumi-download-panel" in cls_low or attr_map.get("data-quality-panel"):
+                self._dl_panel_depth += 1
+                if self._dl_panel_depth == 1:
+                    self._dl_panel_quality = (attr_map.get("data-quality-panel") or "").strip()
+            elif self._dl_panel_depth > 0:
+                self._dl_panel_depth += 1
+            return
+
+        if t == "a" and ("mytsumi-download-button" in cls_low or self._dl_panel_depth > 0):
+            dl_u = _clean_url_attr(attr_map.get("href", ""), self.page_url)
+            if not dl_u.startswith(("http://", "https://")):
+                return
+            fhost = identify_file_host(dl_u)
+            if not fhost:
+                return
+            q_txt = (
+                self._dl_panel_quality
+                or attr_map.get("data-quality")
+                or attr_map.get("title")
+                or ""
+            ).strip()
+            h = _parse_resolution_height(q_txt or dl_u) or 720
+            q_lbl = q_txt or f"{h}p"
+            self.downloads.append(
+                AnimeYTDownloadSource(
+                    url=dl_u,
+                    quality=q_lbl,
+                    provider=fhost,
+                    height=h,
+                    audio_lang=self.audio_lang,
+                    audio_label=self.audio_label,
+                )
+            )
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "button" and self._in_player_btn:
+            self._in_player_btn = False
+            amap = self._pending_player or {}
+            self._pending_player = None
+            raw_u = _clean_url_attr(amap.get("data-player-url", ""), self.page_url)
+            if raw_u.startswith(("http://", "https://")):
+                btn_txt = " ".join("".join(self._btn_parts).split()).strip()
+                kind = (amap.get("data-player-kind") or "").lower()
+                lbl = (amap.get("data-player-label") or btn_txt or "Embed").strip()
+                title_attr = (amap.get("title") or "").strip()
+                h = (
+                    _parse_resolution_height(title_attr)
+                    or _parse_resolution_height(lbl)
+                    or _parse_resolution_height(btn_txt)
+                    or 720
+                )
+                lang_raw = (amap.get("data-only") or amap.get("data-lang") or "").strip()
+                a_code, a_lbl = _normalize_audio_lang(lang_raw) if lang_raw else (self.audio_lang, self.audio_label)
+                if lang_raw and a_code not in {"sub", "lat", "cast"}:
+                    a_code, a_lbl = self.audio_lang, self.audio_label
+                is_dir = (kind == "video") or _is_direct_video_url(raw_u)
+                self.players.append(
+                    AnimeYTPlayerSource(
+                        url=raw_u,
+                        quality=f"{h}p" if h else "HD",
+                        height=h,
+                        label=lbl,
+                        audio_lang=a_code,
+                        audio_label=a_lbl,
+                        is_direct=is_dir,
+                    )
+                )
+        elif t == "div" and self._dl_panel_depth > 0:
+            self._dl_panel_depth -= 1
+            if self._dl_panel_depth == 0:
+                self._dl_panel_quality = ""
+
+    def handle_data(self, data: str) -> None:
+        if self._in_player_btn:
+            self._btn_parts.append(data)
+
+
 def parse_mytsumi_container_html(
     html_text: str,
     *,
     audio_lang: str = "",
     audio_label: str = "",
+    base_url: str = "https://mytsumi.com/",
 ) -> tuple[list[AnimeYTPlayerSource], list[AnimeYTDownloadSource]]:
-    """Extrae `videoTabs` y `downloadsByQuality` embebidos en mytsumi contenedor.php."""
+    """Extrae `videoTabs`/`downloadsByQuality` JS y DOM moderno (`container.php?open=1`) en Mytsumi."""
     players: list[AnimeYTPlayerSource] = []
     downloads: list[AnimeYTDownloadSource] = []
+    seen_p: set[tuple[str, str]] = set()
+    seen_d: set[tuple[str, str]] = set()
 
     tabs = _decode_js_assignment(html_text or "", "videoTabs", list) or []
     for tab in tabs:
@@ -751,20 +1167,31 @@ def parse_mytsumi_container_html(
             continue
         if bool(tab.get("is_fake_player")):
             continue
-        raw_u = _clean_url_attr(str(tab.get("url") or ""))
+        raw_u = _clean_url_attr(str(tab.get("url") or ""), base_url)
         if not raw_u.startswith(("http://", "https://")):
             continue
         tab_name = str(tab.get("tab_name") or tab.get("server") or "Embed").strip()
-        players.append(
-            AnimeYTPlayerSource(
-                url=raw_u,
-                quality="HD",
-                height=720,
-                label=tab_name,
-                audio_lang=audio_lang,
-                audio_label=audio_label,
-            )
+        q_raw = str(tab.get("quality") or tab.get("resolution") or tab_name or "").strip()
+        h = _parse_resolution_height(q_raw) or 720
+        is_dir = (
+            bool(tab.get("is_mp4"))
+            or str(tab.get("type") or tab.get("kind") or "").lower() in {"video", "mp4", "direct"}
+            or _is_direct_video_url(raw_u)
         )
+        key_p = (audio_lang, raw_u)
+        if key_p not in seen_p:
+            seen_p.add(key_p)
+            players.append(
+                AnimeYTPlayerSource(
+                    url=raw_u,
+                    quality=f"{h}p" if h else "HD",
+                    height=h,
+                    label=tab_name,
+                    audio_lang=audio_lang,
+                    audio_label=audio_label,
+                    is_direct=is_dir,
+                )
+            )
 
     dl_map = _decode_js_assignment(html_text or "", "downloadsByQuality", dict) or {}
     for q_lbl, items in dl_map.items():
@@ -774,52 +1201,192 @@ def parse_mytsumi_container_html(
         for item in items:
             if not isinstance(item, dict):
                 continue
-            dl_u = _clean_url_attr(str(item.get("download_url") or item.get("url") or ""))
+            dl_u = _clean_url_attr(str(item.get("download_url") or item.get("url") or ""), base_url)
             if not dl_u.startswith(("http://", "https://")):
                 continue
             fhost = identify_file_host(dl_u)
             if not fhost:
                 continue
-            downloads.append(
-                AnimeYTDownloadSource(
-                    url=dl_u,
-                    quality=str(q_lbl).strip(),
-                    provider=fhost,
-                    height=h,
-                    audio_lang=audio_lang,
-                    audio_label=audio_label,
+            key_d = (audio_lang, dl_u)
+            if key_d not in seen_d:
+                seen_d.add(key_d)
+                downloads.append(
+                    AnimeYTDownloadSource(
+                        url=dl_u,
+                        quality=str(q_lbl).strip(),
+                        provider=fhost,
+                        height=h,
+                        audio_lang=audio_lang,
+                        audio_label=audio_label,
+                    )
                 )
-            )
+
+    dom_parser = _MytsumiContainerDOMParser(base_url, audio_lang=audio_lang, audio_label=audio_label)
+    dom_parser.feed(html_text or "")
+    dom_parser.close()
+
+    for dp in dom_parser.players:
+        key_p = (dp.audio_lang, dp.url)
+        if key_p not in seen_p:
+            seen_p.add(key_p)
+            players.append(dp)
+    for dd in dom_parser.downloads:
+        key_d = (dd.audio_lang, dd.url)
+        if key_d not in seen_d:
+            seen_d.add(key_d)
+            downloads.append(dd)
 
     return players, downloads
 
 
-async def _resolve_mytsumi_embed(embed_url: str, referer_url: str) -> tuple[
+async def _resolve_mytsumi_embed(
+    embed_url: str,
+    referer_url: str,
+    *,
+    _hop: int = 0,
+    forced_audio: tuple[str, str] = ("", ""),
+) -> tuple[
     list[AnimeYTPlayerSource],
     list[AnimeYTDownloadSource],
     list[tuple[str, str]],
 ]:
-    """Desempaqueta un iframe mytsumi (`multi.php` o `contenedor.php`) en sus pistas, descargas y reproductores."""
+    """Desempaqueta `multi.php`, `contenedor.php`, `container.php` (open=1) y `options.php`."""
+    if _hop >= 4 or not embed_url:
+        return [], [], []
+
     parsed = urlparse(embed_url)
     path_low = parsed.path.lower()
+    inferred_code, inferred_lbl = _infer_audio_from_mytsumi_url(embed_url)
+    eff_code = forced_audio[0] or inferred_code
+    eff_lbl = forced_audio[1] or inferred_lbl
+
+    if "options.php" in path_low:
+        opt_html = await _fetch_text_http(embed_url, referer=referer_url, timeout_sec=16.0)
+        if not opt_html:
+            return [], [], []
+        target = _extract_options_target_url(opt_html, embed_url)
+        if not target:
+            return [], [], []
+        if is_mytsumi_url(target):
+            return await _resolve_mytsumi_embed(
+                target,
+                embed_url,
+                _hop=_hop + 1,
+                forced_audio=(eff_code, eff_lbl),
+            )
+        qs_opt = parse_qs(parsed.query)
+        lbl = ((qs_opt.get("server") or [""])[0] or "Embed").strip().title()
+        ps = [
+            AnimeYTPlayerSource(
+                url=target,
+                quality="HD",
+                height=720,
+                label=lbl,
+                audio_lang=eff_code,
+                audio_label=eff_lbl,
+                is_direct=_is_direct_video_url(target),
+            )
+        ]
+        audios = [(eff_code, eff_lbl)] if eff_code else []
+        return ps, [], audios
+
+    if "container.php" in path_low:
+        open_url = _ensure_container_open_param(embed_url)
+        c_html = await _fetch_text_http(open_url, referer=referer_url, timeout_sec=16.0)
+        if not c_html:
+            return [], [], []
+        p_list, d_list = parse_mytsumi_container_html(
+            c_html,
+            audio_lang=eff_code,
+            audio_label=eff_lbl,
+            base_url=open_url,
+        )
+        if not p_list and not d_list:
+            dom_chk = _MytsumiContainerDOMParser(open_url)
+            dom_chk.feed(c_html)
+            dom_chk.close()
+            if dom_chk.intro_play_url and dom_chk.intro_play_url.rstrip("/") != open_url.rstrip("/"):
+                c_html2 = await _fetch_text_http(dom_chk.intro_play_url, referer=open_url, timeout_sec=16.0)
+                if c_html2:
+                    p_list, d_list = parse_mytsumi_container_html(
+                        c_html2,
+                        audio_lang=eff_code,
+                        audio_label=eff_lbl,
+                        base_url=dom_chk.intro_play_url,
+                    )
+        final_players: list[AnimeYTPlayerSource] = []
+        final_downloads: list[AnimeYTDownloadSource] = list(d_list)
+        audio_opts: list[tuple[str, str]] = []
+        seen_a: set[str] = set()
+        for p in p_list:
+            if is_mytsumi_url(p.url):
+                np, nd, na = await _resolve_mytsumi_embed(
+                    p.url,
+                    open_url,
+                    _hop=_hop + 1,
+                    forced_audio=(p.audio_lang or eff_code, p.audio_label or eff_lbl),
+                )
+                final_players.extend(np)
+                final_downloads.extend(nd)
+                for ac, al in na:
+                    if ac and ac not in seen_a:
+                        seen_a.add(ac)
+                        audio_opts.append((ac, al))
+            else:
+                final_players.append(p)
+                if p.audio_lang and p.audio_lang not in seen_a:
+                    seen_a.add(p.audio_lang)
+                    audio_opts.append((p.audio_lang, p.audio_label or _AUDIO_LANG_LABELS.get(p.audio_lang, p.audio_lang)))
+        for d in final_downloads:
+            if d.audio_lang and d.audio_lang not in seen_a:
+                seen_a.add(d.audio_lang)
+                audio_opts.append((d.audio_lang, d.audio_label or _AUDIO_LANG_LABELS.get(d.audio_lang, d.audio_lang)))
+        return final_players, final_downloads, audio_opts
 
     if "contenedor.php" in path_low:
         c_html = await _fetch_text_http(embed_url, referer=referer_url, timeout_sec=16.0)
         if not c_html:
             return [], [], []
-        p_list, d_list = parse_mytsumi_container_html(c_html)
-        return p_list, d_list, []
+        p_list, d_list = parse_mytsumi_container_html(
+            c_html,
+            audio_lang=eff_code,
+            audio_label=eff_lbl,
+            base_url=embed_url,
+        )
+        audios = [(eff_code, eff_lbl)] if eff_code and (p_list or d_list) else []
+        return p_list, d_list, audios
 
     multi_html = await _fetch_text_http(embed_url, referer=referer_url, timeout_sec=16.0)
     lang_entries = parse_mytsumi_multi_links(multi_html, embed_url)
     if not lang_entries:
+        # Si la URL de mytsumi ya contiene DOM/JS directo (p.ej. container servido con otra ruta)
+        p_list, d_list = parse_mytsumi_container_html(
+            multi_html,
+            audio_lang=eff_code,
+            audio_label=eff_lbl,
+            base_url=embed_url,
+        )
+        if p_list or d_list:
+            audios = [(eff_code, eff_lbl)] if eff_code else []
+            return p_list, d_list, audios
         return [], [], []
 
-    async def _fetch_lang(code: str, lbl: str, c_url: str) -> tuple[str, str, list[AnimeYTPlayerSource], list[AnimeYTDownloadSource]]:
+    async def _fetch_lang(
+        code: str, lbl: str, c_url: str
+    ) -> tuple[str, str, list[AnimeYTPlayerSource], list[AnimeYTDownloadSource]]:
+        c_low = urlparse(c_url).path.lower()
+        if "container.php" in c_low or "options.php" in c_low:
+            np, nd, _ = await _resolve_mytsumi_embed(
+                c_url,
+                embed_url,
+                _hop=_hop + 1,
+                forced_audio=(code, lbl),
+            )
+            return code, lbl, np, nd
         c_html = await _fetch_text_http(c_url, referer=embed_url, timeout_sec=16.0)
         if not c_html:
             return code, lbl, [], []
-        ps, ds = parse_mytsumi_container_html(c_html, audio_lang=code, audio_label=lbl)
+        ps, ds = parse_mytsumi_container_html(c_html, audio_lang=code, audio_label=lbl, base_url=c_url)
         return code, lbl, ps, ds
 
     resolved_langs = await asyncio.gather(
@@ -873,7 +1440,8 @@ async def fetch_animeyt_post(
     raw_title = parser.h1_title or parser.doc_title or slug.replace("-", " ").title()
     title = _clean_animeyt_title(raw_title) or slug.replace("-", " ").title()
 
-    episodes = list(parser.episodes)
+    is_watch_page = url_kind in {"anime", "episodio", "capitulo"}
+    episodes = [] if is_watch_page else list(parser.episodes)
 
     # Series largas (>50 capítulos): cargar bloques adicionales `ep_bloque` si existen
     if url_kind in {"tv", "pelicula"} and len(parser.block_values) > 1:
@@ -940,31 +1508,58 @@ async def fetch_animeyt_post(
     audio_options: list[tuple[str, str]] = []
     seen_audio: set[str] = set()
     seen_player_urls: set[str] = set()
-    seen_dl_urls: set[str] = {d.url for d in final_downloads}
+    seen_dl_urls: set[str] = {f"{d.audio_lang}|{d.url}" for d in final_downloads}
+
+    def _add_audio(code: str, lbl: str) -> None:
+        if code and code not in seen_audio:
+            seen_audio.add(code)
+            audio_options.append((code, lbl or _AUDIO_LANG_LABELS.get(code, code)))
+
+    for fd in final_downloads:
+        if fd.audio_lang:
+            _add_audio(fd.audio_lang, fd.audio_label)
 
     for src in parser.player_sources:
         if is_mytsumi_url(src.url):
-            m_players, m_dls, m_audios = await _resolve_mytsumi_embed(src.url, val_url)
+            forced = (src.audio_lang, src.audio_label) if src.audio_lang else ("", "")
+            m_players, m_dls, m_audios = await _resolve_mytsumi_embed(
+                src.url,
+                val_url,
+                forced_audio=forced,
+            )
             for code, lbl in m_audios:
-                if code not in seen_audio:
-                    seen_audio.add(code)
-                    audio_options.append((code, lbl))
+                _add_audio(code, lbl)
             for mp in m_players:
+                if not mp.audio_lang and src.audio_lang:
+                    mp.audio_lang = src.audio_lang
+                    mp.audio_label = src.audio_label
+                if mp.audio_lang:
+                    _add_audio(mp.audio_lang, mp.audio_label)
                 key_p = f"{mp.audio_lang}|{mp.url}"
                 if key_p not in seen_player_urls:
                     seen_player_urls.add(key_p)
                     final_players.append(mp)
             for md in m_dls:
+                if not md.audio_lang and src.audio_lang:
+                    md.audio_lang = src.audio_lang
+                    md.audio_label = src.audio_label
+                if md.audio_lang:
+                    _add_audio(md.audio_lang, md.audio_label)
                 key_d = f"{md.audio_lang}|{md.url}"
                 if key_d not in seen_dl_urls:
                     seen_dl_urls.add(key_d)
                     final_downloads.append(md)
-            if not m_players and not m_dls and src.url not in seen_player_urls:
-                seen_player_urls.add(src.url)
-                final_players.append(src)
+            if not m_players and not m_dls:
+                key_p = f"{src.audio_lang}|{src.url}"
+                if key_p not in seen_player_urls:
+                    seen_player_urls.add(key_p)
+                    final_players.append(src)
         else:
-            if src.url not in seen_player_urls:
-                seen_player_urls.add(src.url)
+            if src.audio_lang:
+                _add_audio(src.audio_lang, src.audio_label)
+            key_p = f"{src.audio_lang}|{src.url}"
+            if key_p not in seen_player_urls:
+                seen_player_urls.add(key_p)
                 final_players.append(src)
 
     audio_options.sort(key=lambda item: _AUDIO_LANG_ORDER.get(item[0], 99))
@@ -1058,24 +1653,29 @@ def rank_animeyt_sources(
             seen_dl.add(dl.url)
             direct_hosts.append(dl.url)
 
-    def _embed_priority(src: AnimeYTPlayerSource) -> tuple[int, int, int]:
+    def _embed_priority(src: AnimeYTPlayerSource) -> tuple[int, int, int, int]:
         lb = _lang_bucket(src.audio_lang)
         low = src.url.lower()
         lbl = (src.label or "").lower()
-        if "ok.ru" in low:
+        if src.is_direct or _is_direct_video_url(src.url):
             host_prio = 0
-        elif "filemoon" in low or "bysesukior" in low or "moon" in lbl:
+        elif "ok.ru" in low:
             host_prio = 1
-        elif "my.mail.ru" in low or "streamtape" in low:
+        elif "filemoon" in low or "bysesukior" in low or "byse" in low or "moon" in lbl:
             host_prio = 2
-        elif "mega.nz/embed" in low:
+        elif "my.mail.ru" in low or "streamtape" in low:
             host_prio = 3
-        elif "rpmvid" in low or "abyss" in low:
-            host_prio = 5
-        else:
+        elif "mega.nz/embed" in low:
             host_prio = 4
+        elif "rpmvid" in low or "abyss" in low:
+            host_prio = 6
+        else:
+            host_prio = 5
         h = src.height or 720
-        return (lb, host_prio, -h)
+        if max_height and max_height > 0:
+            fit = 0 if 0 < h <= max_height else 2
+            return (lb, fit, host_prio, -h if fit == 0 else h)
+        return (lb, 0, host_prio, -h)
 
     embeds: list[str] = []
     seen_emb: set[str] = set()
@@ -1085,3 +1685,50 @@ def rank_animeyt_sources(
             embeds.append(ps.url)
 
     return embeds, direct_hosts, []
+
+
+def plan_animeyt_download_candidates(
+    post: AnimeYTPost,
+    max_height: int | None = None,
+    audio_lang: str | None = None,
+) -> list[tuple[str, str]]:
+    """Genera secuencia priorizada ('host'|'embed', url) respetando presupuesto de calidad."""
+    embeds, direct_hosts, _ = rank_animeyt_sources(
+        post,
+        max_height=max_height,
+        audio_lang=audio_lang,
+    )
+    if not max_height or max_height <= 0:
+        # Sin tope de calidad: hosts saludables y streams MP4 directos primero, luego embeds
+        host_set: list[tuple[str, str]] = [("host", u) for u in direct_hosts]
+        direct_players = [("embed", u) for u in embeds if is_direct_animeyt_player_url(u, post)]
+        other_embeds = [("embed", u) for u in embeds if not is_direct_animeyt_player_url(u, post)]
+        return direct_players + host_set + other_embeds
+
+    dl_height_map = {d.url: (d.height or 0) for d in post.downloads}
+    ps_height_map = {p.url: (p.height or 720) for p in post.player_sources}
+
+    fit_hosts: list[tuple[str, str]] = []
+    oversized_hosts: list[tuple[str, str]] = []
+    for u in direct_hosts:
+        h = dl_height_map.get(u, 0)
+        if h == 0 or h <= max_height:
+            fit_hosts.append(("host", u))
+        else:
+            oversized_hosts.append(("host", u))
+
+    fit_direct_players: list[tuple[str, str]] = []
+    fit_embeds: list[tuple[str, str]] = []
+    oversized_embeds: list[tuple[str, str]] = []
+    for u in embeds:
+        h = ps_height_map.get(u, 720)
+        is_dir = is_direct_animeyt_player_url(u, post)
+        if h <= max_height:
+            if is_dir:
+                fit_direct_players.append(("embed", u))
+            else:
+                fit_embeds.append(("embed", u))
+        else:
+            oversized_embeds.append(("embed", u))
+
+    return fit_hosts + fit_direct_players + fit_embeds + oversized_hosts + oversized_embeds

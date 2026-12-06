@@ -698,6 +698,309 @@ class TestAnimeYTAndCompucaliTV(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(out_file.is_file())
             self.assertEqual(out_file.name, "The Show (2026) - T02E08.mkv")
 
+    async def test_search_animeyt_uses_wp_json_and_unescapes_html(self) -> None:
+        payload = (
+            '{"items":[{"id":110290,"title":"Frieren &#8211; Beyond Journey&#8217;s End",'
+            '"type":"TV","season":"Invierno 2026","rating":"9.1",'
+            '"url":"https://animeyt.cc/tv/frieren-2026/","image":"https://animeyt.cc/frieren.jpg"}]}'
+        )
+        with patch.object(animeyt, "_fetch_text_http", AsyncMock(return_value=payload)):
+            res = await animeyt.search_animeyt("Frieren", limit=5)
+
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0].title, "Frieren – Beyond Journey’s End")
+        self.assertEqual(res[0].post_type, "tv")
+        self.assertEqual(res[0].year, "2026")
+        self.assertEqual(res[0].rating, "9.1")
+
+    async def test_mytsumi_container_php_open_dom_and_direct_mp4_priority(self) -> None:
+        watch_html = """
+        <html><head><title>Episode 1 - AnimeYT</title></head><body><main>
+        <h1>Jujutsu Kaisen Episodio 1</h1>
+        <iframe data-src="https://mytsumi.com/container.php?id=abc999&amp;only=SUB"></iframe>
+        <a href="https://animeyt.cc/110289/anime/previous-ep/">Capitulo anterior</a>
+        <a href="https://animeyt.cc/110291/anime/next-ep/">Capitulo siguiente</a>
+        </main></body></html>
+        """
+        container_intro_html = (
+            '<div data-mode="intro">'
+            '<a id="mytsumi-intro-play" href="https://mytsumi.com/container.php?id=abc999&only=SUB&open=1">Ver</a>'
+            '</div>'
+        )
+        container_runtime_html = """
+        <div class="mytsumi-tabs">
+          <button type="button" class="mytsumi-tab" data-player-url="https://archive.org/download/ep1/ep1.mp4" data-player-kind="video" data-player-label="Omega" title="Omega · 720p">Omega</button>
+          <button type="button" class="mytsumi-tab" data-player-url="https://ok.ru/videoembed/777111" data-player-kind="iframe" data-player-label="OK" title="OK · 1080p">OK</button>
+        </div>
+        <div class="mytsumi-download-panel" data-quality-panel="1080p">
+          <a class="mytsumi-download-button" href="https://gofile.io/d/gf1080">GoFile</a>
+        </div>
+        <div class="mytsumi-download-panel" data-quality-panel="4K">
+          <a class="mytsumi-download-button" href="https://pixeldrain.com/u/pd2160">Pixeldrain</a>
+        </div>
+        """
+
+        async def fake_fetch(url: str, *, referer: str = "", timeout_sec: float = 18.0) -> str:
+            if "/110290/anime/" in url:
+                return watch_html
+            if "container.php" in url and "open=1" in url:
+                return container_runtime_html
+            if "container.php" in url:
+                return container_intro_html
+            return ""
+
+        with patch.object(animeyt, "_fetch_text_http", side_effect=fake_fetch):
+            post = await animeyt.fetch_animeyt_post("https://animeyt.cc/110290/anime/jjk-cap-1/")
+
+        assert post is not None
+        self.assertEqual(post.episodes, [])
+        self.assertEqual([c for c, _ in post.audio_options], ["sub"])
+        self.assertEqual(len(post.player_sources), 2)
+        direct_src = next(p for p in post.player_sources if "archive.org" in p.url)
+        self.assertTrue(direct_src.is_direct)
+        self.assertEqual(direct_src.height, 720)
+
+        plan_720 = animeyt.plan_animeyt_download_candidates(post, max_height=720, audio_lang="sub")
+        # 720p direct MP4 must precede oversized 1080p/4K hosts when 720p is requested
+        self.assertEqual(plan_720[0], ("embed", "https://archive.org/download/ep1/ep1.mp4"))
+
+    async def test_mytsumi_options_php_base64_and_old_mytsumi_unwrap(self) -> None:
+        import base64
+
+        watch_html = """
+        <html><body><main><h1>Bleach Cap 1</h1>
+        <iframe data-src="https://mytsumi.com/multiplayer/options.php?server=multi&amp;value=b1"></iframe>
+        <iframe data-src="https://old.mytsumi.com/players/options.php?server=moon&amp;value=m1"></iframe>
+        </main></body></html>
+        """
+        enc_target = base64.b64encode(b"https://mytsumi.com/multiplayer/contenedor.php?id=b1").decode("ascii")
+        options_html = f'<script>const azakuEncodedURL = "{enc_target}";</script>'
+        old_options_html = '<script>window.location.href = "https://filemoon.to/e/oldmoon123";</script>'
+
+        async def fake_fetch(url: str, *, referer: str = "", timeout_sec: float = 18.0) -> str:
+            if "/110116/anime/" in url:
+                return watch_html
+            if "mytsumi.com/multiplayer/options.php" in url:
+                return options_html
+            if "old.mytsumi.com/players/options.php" in url:
+                return old_options_html
+            if "contenedor.php?id=b1" in url:
+                return SAMPLE_CONTENEDOR_SUB
+            return ""
+
+        with patch.object(animeyt, "_fetch_text_http", side_effect=fake_fetch):
+            post = await animeyt.fetch_animeyt_post("https://animeyt.cc/110116/anime/bleach-cap-1/")
+
+        assert post is not None
+        urls = [p.url for p in post.player_sources]
+        self.assertIn("https://ok.ru/videoembed/999111", urls)
+        self.assertIn("https://filemoon.to/e/oldmoon123", urls)
+        self.assertEqual(len(post.downloads), 2)
+
+    async def test_template_sources_soraurlx_and_handler_get_options(self) -> None:
+        from sites.animeyt import AnimeYTHandler
+
+        tpl_watch_html = """
+        <html><body><main>
+        <h1>Solo Leveling Cap 1</h1>
+        <button data-source-index="0" data-source-label="OK"><span>LAT</span><b>OK</b></button>
+        <template data-source-template="0">
+          <iframe src="https://ok.ru/videoembed/lat123"></iframe>
+        </template>
+        <div class="soraddlx">
+          <h4>Sub Español</h4>
+          <div class="soraurlx">
+            <strong>4K</strong>
+            <a href="/new/descarga.php?server=pixel&amp;value=broken">PixelBroken</a>
+            <a href="https://mega.nz/file/sub4k#KEY">Mega 4K</a>
+          </div>
+          <div class="soraurlx">
+            <strong>720p</strong>
+            <a href="https://mediafire.com/file/sub720/ep1.mp4">MF 720p</a>
+          </div>
+        </div>
+        </main></body></html>
+        """
+        with patch.object(animeyt, "_fetch_text_http", AsyncMock(return_value=tpl_watch_html)):
+            handler = AnimeYTHandler()
+            opts = await handler.get_options("https://animeyt.cc/93586/anime/solo-leveling-1/")
+            post = await animeyt.fetch_animeyt_post("https://animeyt.cc/93586/anime/solo-leveling-1/")
+
+        assert post is not None
+        self.assertEqual(sorted(c for c, _ in post.audio_options), ["lat", "sub"])
+        self.assertFalse(any("descarga.php" in d.url for d in post.downloads))
+        self.assertEqual(sorted(d.height for d in post.downloads), [720, 2160])
+        self.assertTrue(len(opts) >= 3)
+        self.assertEqual({o.height for o in opts}, {720, 2160})
+
+    async def test_extract_series_catalog_supports_animeyt_tv_and_ignores_watch_page(self) -> None:
+        from core import series_extractor
+
+        with patch.object(animeyt, "_fetch_text_http", AsyncMock(return_value=SAMPLE_SERIES_HTML)):
+            tv_cat = await series_extractor.extract_series_catalog(
+                "https://animeyt.cc/tv/kimetsu-no-yaiba-hashira-geiko-hen/"
+            )
+            watch_cat = await series_extractor.extract_series_catalog(
+                "https://animeyt.cc/60172/anime/kimetsu-no-yaiba-hashira-geiko-hen-capitulo-1-esp/"
+            )
+
+        assert tv_cat is not None
+        self.assertEqual(tv_cat.total_episodes, 2)
+        self.assertIsNone(watch_cat)
+
+    async def test_uploader_animeyt_preserves_sniffer_referer_and_streams_direct_mp4(self) -> None:
+        # 1) Direct MP4 player streams via HTTP without calling yt-dlp or Playwright
+        direct_post = animeyt.AnimeYTPost(
+            post_id="501",
+            title="Direct MP4 Ep 1",
+            slug="direct-mp4-ep-1",
+            url="https://animeyt.cc/501/anime/direct-mp4-ep-1/",
+            player_sources=[
+                animeyt.AnimeYTPlayerSource(
+                    url="https://archive.org/download/show/ep1.mp4",
+                    quality="720p",
+                    height=720,
+                    label="Omega",
+                    is_direct=True,
+                )
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+
+            async def fake_stream(direct_u, out_p, hdrs, cancel_ev, size_b, on_prog):
+                out_p.write_bytes(b"directmp4")
+                return out_p
+
+            with (
+                patch.object(uploader, "fetch_animeyt_post", AsyncMock(return_value=direct_post)),
+                patch.object(uploader, "ensure_ytdlp", return_value=Path("/usr/bin/yt-dlp")),
+                patch.object(uploader, "_run_ytdlp_download") as mock_ytdlp,
+                patch.object(uploader, "_stream_direct_http_or_curl", side_effect=fake_stream),
+                patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+            ):
+                out_f = await uploader.download_from_url(
+                    direct_post.url,
+                    dest,
+                    dest / "bin",
+                    asyncio.Event(),
+                )
+            self.assertTrue(out_f.is_file())
+            self.assertEqual(out_f.name, "Direct MP4 Ep 1.mp4")
+            mock_ytdlp.assert_not_called()
+
+        # 2) Sniffer preserves iframe inner Referer instead of overwriting with animeyt.cc
+        sniff_post = animeyt.AnimeYTPost(
+            post_id="502",
+            title="Sniff Referer Ep 2",
+            slug="sniff-referer-ep-2",
+            url="https://animeyt.cc/502/anime/sniff-referer-ep-2/",
+            player_sources=[
+                animeyt.AnimeYTPlayerSource(
+                    url="https://byse.example/e/xyz999",
+                    quality="1080p",
+                    height=1080,
+                    label="Byse",
+                )
+            ],
+        )
+        seen_hdrs: list[dict[str, str]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            inner_sniff = WebSniffResult(
+                page_url="https://byse.example/e/xyz999",
+                title="Byse Stream",
+                media_urls=["https://cdn.byse.example/master.m3u8"],
+                headers={"Referer": "https://byse.example/e/xyz999", "Origin": "https://byse.example"},
+            )
+
+            async def fake_ff(stream_url, out_path, headers, cancel_event):
+                seen_hdrs.append(dict(headers))
+                out_path.write_bytes(b"hlsbytes")
+                return out_path
+
+            with (
+                patch.object(uploader, "fetch_animeyt_post", AsyncMock(return_value=sniff_post)),
+                patch.object(uploader, "ensure_ytdlp", return_value=None),
+                patch.object(uploader, "sniff_web_media", AsyncMock(return_value=inner_sniff)),
+                patch.object(uploader, "_resolve_hls_variant_for_height", AsyncMock(side_effect=lambda u, h, m: u)),
+                patch.object(uploader, "_ffmpeg_stream_copy_download", side_effect=fake_ff),
+                patch.object(uploader, "_validate_external_url", side_effect=lambda u: u),
+            ):
+                out_f2 = await uploader.download_from_url(
+                    sniff_post.url,
+                    dest,
+                    dest / "bin",
+                    asyncio.Event(),
+                )
+            self.assertTrue(out_f2.is_file())
+            self.assertEqual(seen_hdrs[0].get("Referer"), "https://byse.example/e/xyz999")
+
+    async def test_post_update_announces_summary_to_results_channel(self) -> None:
+        from core import git_updater
+        from core.self_healer import SelfHealingSupervisor
+
+        summary = git_updater.summarize_update_changes(
+            commit_subjects=["Arregla descargas AnimeYT y subida rápida a Telegram"],
+            changed_files=["core/animeyt.py", "core/uploader.py"],
+        )
+        self.assertTrue(summary)
+        formatted = git_updater.format_update_channel_announcement(summary)
+        self.assertIn("Bot Actualizado", formatted)
+
+        sent_messages: list[tuple[int, str]] = []
+
+        class _FakeDB:
+            def __init__(self) -> None:
+                self.settings = {
+                    "pending_post_update_audit": "1",
+                    "pending_update_channel_notice": "• Mejora en descargas y subidas de AnimeYT",
+                    "last_announced_git_sha": "",
+                }
+
+            async def get_setting(self, key: str, default: str = "") -> str:
+                return self.settings.get(key, default)
+
+            async def set_setting(self, key: str, val: str) -> None:
+                self.settings[key] = val
+
+            async def get_effective_output_channel(self, *_args):
+                return (-1001234567890, "Canal Resultados")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = SimpleNamespace(data_dir=Path(tmp), base_dir=Path(tmp), owner_id=999)
+            db = _FakeDB()
+            sup = SelfHealingSupervisor(
+                client=SimpleNamespace(),
+                config=cfg,
+                db=db,
+                queue_mgr=SimpleNamespace(),
+                direct_store=SimpleNamespace(),
+                user_session=SimpleNamespace(),
+            )
+            auditor = SimpleNamespace(
+                run_full_audit=AsyncMock(
+                    return_value=SimpleNamespace(overall_ok=True, ok_count=5, warn_count=0, results=[])
+                )
+            )
+
+            async def fake_send(_cli, chat_id, text, **_kw):
+                sent_messages.append((int(chat_id), text))
+
+            with (
+                patch("core.self_healer.asyncio.sleep", AsyncMock()),
+                patch("core.self_healer.safe_send_message", side_effect=fake_send),
+                patch("core.git_updater.get_current_git_sha", AsyncMock(return_value="abc123")),
+                patch("core.module_auditor.format_audit_report", return_value="AUDIT OK"),
+            ):
+                await sup.handle_startup_notices(auditor)
+
+        channel_msgs = [t for cid, t in sent_messages if cid == -1001234567890]
+        self.assertEqual(len(channel_msgs), 1)
+        self.assertIn("Mejora en descargas y subidas de AnimeYT", channel_msgs[0])
+        self.assertEqual(db.settings["pending_post_update_audit"], "")
+        self.assertEqual(db.settings["pending_update_channel_notice"], "")
+
 
 if __name__ == "__main__":
     unittest.main()
