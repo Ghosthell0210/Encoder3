@@ -1001,6 +1001,56 @@ class TestAnimeYTAndCompucaliTV(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db.settings["pending_post_update_audit"], "")
         self.assertEqual(db.settings["pending_update_channel_notice"], "")
 
+    async def test_git_updater_hardened_origin_branch_and_reset_error_check(self) -> None:
+        from core import git_updater
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            (repo_dir / ".git").mkdir()
+            (repo_dir / "bot.py").write_text("# v1", encoding="utf-8")
+            (repo_dir / "core").mkdir()
+            (repo_dir / "handlers").mkdir()
+
+            seen_cmds: list[tuple[str, ...]] = []
+
+            async def fake_git(_cwd: Path, *args: str) -> tuple[int, str, str]:
+                seen_cmds.append(args)
+                cmd = " ".join(args)
+                if cmd.startswith("remote set-url"):
+                    return 0, "", ""
+                if cmd == "rev-parse HEAD":
+                    return 0, "1111111111111111111111111111111111111111", ""
+                if cmd == "ls-remote --symref origin HEAD":
+                    return 0, "ref: refs/heads/prod-sync\tHEAD\n2222222222222222222222222222222222222222\tHEAD", ""
+                if cmd.startswith("fetch --depth 1 origin "):
+                    return (0, "", "") if args[-1] == "prod-sync" else (1, "", "no ref")
+                if cmd == "rev-parse FETCH_HEAD":
+                    return 0, "2222222222222222222222222222222222222222", ""
+                if cmd.startswith("checkout -B") or cmd.startswith("reset --hard"):
+                    return 1, "", "permission denied"
+                return 0, "", ""
+
+            env_patch = {
+                "GIT_ADDRESS": "https://git.example.com/user/my-bot-repo",
+                "BRANCH": "",
+                "GIT_BRANCH": "",
+                "ACCESS_TOKEN": "",
+            }
+            with (
+                patch.dict("os.environ", env_patch, clear=False),
+                patch.object(git_updater.shutil, "which", return_value="/usr/bin/git"),
+                patch.object(git_updater, "_run_git", side_effect=fake_git),
+            ):
+                ok, msg, changed, _ = await git_updater.pull_from_github_detailed(
+                    repo_dir, app_dir=repo_dir
+                )
+
+            self.assertFalse(ok)
+            self.assertFalse(changed)
+            self.assertIn("permission denied", msg)
+            self.assertIn(("remote", "set-url", "origin", "https://git.example.com/user/my-bot-repo"), seen_cmds)
+            self.assertIn(("fetch", "--depth", "1", "origin", "prod-sync"), seen_cmds)
+
 
 if __name__ == "__main__":
     unittest.main()

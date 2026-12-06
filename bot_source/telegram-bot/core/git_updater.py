@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -46,6 +47,8 @@ def _build_remote_url(repo_url: str, username: str, token: str) -> str:
 async def _run_git(cwd: Path, *args: str) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         "git",
+        "-c",
+        "safe.directory=*",
         *args,
         cwd=str(cwd),
         stdout=asyncio.subprocess.PIPE,
@@ -57,6 +60,18 @@ async def _run_git(cwd: Path, *args: str) -> tuple[int, str, str]:
         out.decode("utf-8", errors="replace").strip(),
         err.decode("utf-8", errors="replace").strip(),
     )
+
+
+async def _detect_remote_default_branch(repo_dir: Path) -> str:
+    """Consulta `git ls-remote --symref origin HEAD` para conocer la rama principal real en GitHub."""
+    code, out, _ = await _run_git(repo_dir, "ls-remote", "--symref", "origin", "HEAD")
+    if code != 0 or not out:
+        return ""
+    for line in out.splitlines():
+        m = re.match(r"ref:\s+refs/heads/(\S+)\s+HEAD$", line.strip())
+        if m:
+            return m.group(1).strip()
+    return ""
 
 
 def _find_bot_source_root(repo_root: Path, app_dir: Path) -> Path:
@@ -342,12 +357,14 @@ async def pull_from_github_detailed(
         or os.getenv("GIT_REPO", "").strip()
         or os.getenv("GITHUB_REPO", "").strip()
     )
-    branch = os.getenv("BRANCH", "").strip() or os.getenv("GIT_BRANCH", "").strip() or "main"
+    explicit_branch = os.getenv("BRANCH", "").strip() or os.getenv("GIT_BRANCH", "").strip()
+    branch = explicit_branch or "main"
     username = os.getenv("USERNAME", "").strip()
     token = os.getenv("ACCESS_TOKEN", "").strip()
 
     git_bin = shutil.which("git")
     resolved_repo = repo_root.resolve()
+    git_fail_reason = ""
 
     if git_bin:
         for cand in (target_app, resolved_repo, target_app.parent, resolved_repo.parent, target_app.parent.parent):
@@ -361,65 +378,89 @@ async def pull_from_github_detailed(
             await _run_git(resolved_repo, "init")
             await _run_git(resolved_repo, "remote", "remove", "origin")
             await _run_git(resolved_repo, "remote", "add", "origin", remote_url)
-        elif repo_url and token and git_dir.exists():
+        elif repo_url and git_dir.exists():
             remote_url = _build_remote_url(repo_url, username, token)
             await _run_git(resolved_repo, "remote", "set-url", "origin", remote_url)
 
         _, before_sha, _ = await _run_git(resolved_repo, "rev-parse", "HEAD")
 
-        branches_to_try = [branch, "main", "master"]
+        remote_default = ""
+        if not explicit_branch:
+            remote_default = await _detect_remote_default_branch(resolved_repo)
+
+        raw_branches = [explicit_branch, remote_default, "main", "master"]
+        branches_to_try: list[str] = []
+        for b in raw_branches:
+            if b and b not in branches_to_try:
+                branches_to_try.append(b)
+
         fetched_ok = False
-        used_branch = branch
+        used_branch = branches_to_try[0] if branches_to_try else branch
+        last_fetch_err = ""
         for b in branches_to_try:
-            code, _, _ = await _run_git(resolved_repo, "fetch", "--depth", "1", "origin", b)
+            code, _, err_txt = await _run_git(resolved_repo, "fetch", "--depth", "1", "origin", b)
             if code == 0:
                 fetched_ok = True
                 used_branch = b
                 break
+            if err_txt:
+                last_fetch_err = err_txt
 
         if fetched_ok:
-            code, _, _err = await _run_git(resolved_repo, "checkout", "-B", used_branch, "FETCH_HEAD")
+            _, fetch_sha, _ = await _run_git(resolved_repo, "rev-parse", "FETCH_HEAD")
+            code, _, co_err = await _run_git(resolved_repo, "checkout", "-B", used_branch, "FETCH_HEAD")
             if code != 0:
-                await _run_git(resolved_repo, "reset", "--hard", "FETCH_HEAD")
+                code_rst, _, rst_err = await _run_git(resolved_repo, "reset", "--hard", "FETCH_HEAD")
+                if code_rst != 0:
+                    git_fail_reason = rst_err or co_err or "No se pudo aplicar FETCH_HEAD."
 
             _, after_sha, _ = await _run_git(resolved_repo, "rev-parse", "HEAD")
-            _, commit_msg, _ = await _run_git(resolved_repo, "log", "-1", "--pretty=%h %s")
-            _, commit_subj, _ = await _run_git(resolved_repo, "log", "-1", "--pretty=%s")
-
-            commit_subjects: list[str] = []
-            git_changed_files: list[str] = []
-            if before_sha and after_sha and before_sha != after_sha:
-                c_log, out_log, _ = await _run_git(
-                    resolved_repo, "log", "--no-merges", "--pretty=%s", "-n", "6", f"{before_sha}..{after_sha}"
+            if not git_fail_reason and fetch_sha and after_sha != fetch_sha:
+                git_fail_reason = (
+                    f"HEAD quedó en {after_sha[:7] or '?'} en lugar de {fetch_sha[:7]}."
                 )
-                if c_log == 0 and out_log:
-                    commit_subjects = [ln.strip() for ln in out_log.splitlines() if ln.strip()]
-                c_diff, out_diff, _ = await _run_git(resolved_repo, "diff", "--name-only", before_sha, after_sha)
-                if c_diff == 0 and out_diff:
-                    git_changed_files = [ln.strip() for ln in out_diff.splitlines() if ln.strip()]
-            if not commit_subjects and commit_subj:
-                commit_subjects = [commit_subj.strip()]
 
-            src_root = _find_bot_source_root(resolved_repo, target_app)
-            copied_count, synced_files = _sync_source_tree_with_files(src_root, target_app)
-            _clear_pycache(target_app)
+            if not git_fail_reason:
+                _, commit_msg, _ = await _run_git(resolved_repo, "log", "-1", "--pretty=%h %s")
+                _, commit_subj, _ = await _run_git(resolved_repo, "log", "-1", "--pretty=%s")
 
-            changed = bool((after_sha and after_sha != before_sha) or copied_count > 0)
-            if changed:
-                await _sync_requirements(target_app)
-                summary = summarize_update_changes(
-                    commit_subjects=commit_subjects,
-                    changed_files=[*git_changed_files, *synced_files],
-                    custom_note=custom_note,
-                )
-                extra = f" ({copied_count} archivos sincronizados)" if copied_count > 0 else ""
-                return True, f"Actualizado a `{commit_msg}`{extra}.", True, summary
-            return True, f"Ya estabas en la última versión (`{commit_msg}`).", False, ""
+                commit_subjects: list[str] = []
+                git_changed_files: list[str] = []
+                if before_sha and after_sha and before_sha != after_sha:
+                    c_log, out_log, _ = await _run_git(
+                        resolved_repo, "log", "--no-merges", "--pretty=%s", "-n", "6", f"{before_sha}..{after_sha}"
+                    )
+                    if c_log == 0 and out_log:
+                        commit_subjects = [ln.strip() for ln in out_log.splitlines() if ln.strip()]
+                    c_diff, out_diff, _ = await _run_git(resolved_repo, "diff", "--name-only", before_sha, after_sha)
+                    if c_diff == 0 and out_diff:
+                        git_changed_files = [ln.strip() for ln in out_diff.splitlines() if ln.strip()]
+                if not commit_subjects and commit_subj:
+                    commit_subjects = [commit_subj.strip()]
+
+                src_root = _find_bot_source_root(resolved_repo, target_app)
+                copied_count, synced_files = _sync_source_tree_with_files(src_root, target_app)
+                _clear_pycache(target_app)
+
+                changed = bool((after_sha and after_sha != before_sha) or copied_count > 0)
+                if changed:
+                    await _sync_requirements(target_app)
+                    summary = summarize_update_changes(
+                        commit_subjects=commit_subjects,
+                        changed_files=[*git_changed_files, *synced_files],
+                        custom_note=custom_note,
+                    )
+                    extra = f" ({copied_count} archivos sincronizados)" if copied_count > 0 else ""
+                    return True, f"Actualizado en `{used_branch}` a `{commit_msg}`{extra}.", True, summary
+                return True, f"Ya estabas en la última versión (`{used_branch}` · `{commit_msg}`).", False, ""
+        elif last_fetch_err:
+            git_fail_reason = last_fetch_err
 
     # Fallback: Descargar ZIP oficial de GitHub (simulando actualización manual por ZIP) si git no está disponible o falló
     if repo_url and "github.com" in repo_url.lower():
         clean_repo = repo_url.rstrip("/").removesuffix(".git")
-        zip_url = f"{clean_repo}/archive/refs/heads/{branch}.zip"
+        zip_branch = explicit_branch or locals().get("used_branch") or locals().get("remote_default") or branch
+        zip_url = f"{clean_repo}/archive/refs/heads/{zip_branch}.zip"
         tmp_dir = target_app / "temp_git_zip"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         zip_path = tmp_dir / "source.zip"
@@ -430,7 +471,7 @@ async def pull_from_github_detailed(
                 hdrs["Authorization"] = f"token {token}"
             async with aiohttp.ClientSession() as sess:
                 async with sess.get(zip_url, headers=hdrs) as resp:
-                    if resp.status == 404 and branch == "main":
+                    if resp.status == 404 and zip_branch != "master":
                         zip_url = f"{clean_repo}/archive/refs/heads/master.zip"
                         async with sess.get(zip_url, headers=hdrs) as resp2:
                             if resp2.status < 400:
@@ -467,7 +508,13 @@ async def pull_from_github_detailed(
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return False, f"Error actualizando vía ZIP de GitHub: {str(exc)[:160]}", False, ""
 
-    return False, "No se pudo actualizar (git no disponible y GIT_ADDRESS no es un repositorio GitHub válido).", False, ""
+    detail_err = f" ({git_fail_reason[:120]})" if git_fail_reason else ""
+    return (
+        False,
+        f"No se pudo actualizar desde GitHub{detail_err}. Verifica GIT_ADDRESS/BRANCH o permisos del repositorio.",
+        False,
+        "",
+    )
 
 
 async def pull_from_github(repo_root: Path, app_dir: Path | None = None) -> tuple[bool, str, bool]:
