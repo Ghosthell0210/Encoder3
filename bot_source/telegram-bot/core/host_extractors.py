@@ -112,6 +112,9 @@ def identify_file_host(url: str) -> str | None:
         "bunkrr.ru": "bunkr",
         "mega.nz": "mega",
         "mega.co.nz": "mega",
+        "transfer.it": "transfer",
+        "megaup.net": "megaup",
+        "megaup.to": "megaup",
     }
     for domain, label in mapping.items():
         if host == domain or host.endswith(f".{domain}"):
@@ -394,8 +397,29 @@ def _gofile_items_from_children(
 ) -> list[tuple[str, str]]:
     """Añade los archivos de `data` a `out`; devuelve las subcarpetas [(id, ruta)] pendientes."""
     subfolders: list[tuple[str, str]] = []
+    if not isinstance(data, dict):
+        return subfolders
+
+    if data.get("type") == "file" and data.get("link"):
+        link = str(data.get("link") or "")
+        name = str(data.get("name") or "gofile_file")
+        if link:
+            out.append(
+                ExtractedHostLink(
+                    host="gofile",
+                    direct_url=link,
+                    filename=name,
+                    headers=_gofile_download_headers(token),
+                    size_bytes=int(data.get("size") or 0),
+                    item_id=str(data.get("id") or content_id),
+                    rel_path=f"{prefix}{name}",
+                )
+            )
+        return subfolders
+
     children = data.get("children") or {}
-    for child in children.values() if isinstance(children, dict) else []:
+    child_iter = children.values() if isinstance(children, dict) else (children if isinstance(children, list) else [])
+    for child in child_iter:
         if not isinstance(child, dict):
             continue
         name = str(child.get("name") or "gofile_file")
@@ -565,6 +589,8 @@ async def _extract_1fichier(url: str) -> ExtractedHostLink:
     if status >= 400:
         raise RuntimeError(f"1Fichier devolvió HTTP {status}.")
     low = html.lower()
+    if "accés restreint" in low or "access restricted" in low or "professional infrastructure" in low or "vpn/proxy" in low:
+        raise HostLinkError("1Fichier bloquea la IP del servidor (hosting/VPS).")
     if "the requested file could not be found" in low or "le fichier demandé n'existe pas" in low:
         raise RuntimeError("El archivo solicitado no existe en 1Fichier.")
     if "password" in low and 'name="pass"' in low:
@@ -610,6 +636,37 @@ async def _extract_1fichier(url: str) -> ExtractedHostLink:
                 return ExtractedHostLink(host="1fichier", direct_url=direct, filename=fname, headers={"Referer": final_url})
 
     raise RuntimeError("No se encontró el enlace directo en 1Fichier (puede requerir espera o captcha).")
+
+
+async def _extract_transfer_it(url: str) -> ExtractedHostLink:
+    status, html, _, final_url = await _http_get_text(url)
+    if status >= 400:
+        raise RuntimeError(f"Transfer.it devolvió HTTP {status}.")
+    m = re.search(r'href="(https?://[^"]+(?:download|dl|file)[^"]*)"', html, re.IGNORECASE)
+    if not m:
+        m = re.search(r'(https?://[a-z0-9-]+\.transfer\.it/[^"\s<>]+)', html, re.IGNORECASE)
+    if m:
+        direct = m.group(1)
+        fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "transfer_file"
+        return ExtractedHostLink(host="transfer", direct_url=direct, filename=fname, headers={"Referer": final_url})
+    return ExtractedHostLink(host="transfer", direct_url=final_url, filename="transfer_file")
+
+
+async def _extract_megaup(url: str) -> ExtractedHostLink:
+    status, html, _, final_url = await _http_get_text(url)
+    if status >= 400:
+        raise RuntimeError(f"MegaUp devolvió HTTP {status}.")
+    low = html.lower()
+    if "file not found" in low or "archivo no encontrado" in low or "deleted" in low:
+        raise RuntimeError("El archivo no existe en MegaUp o fue eliminado.")
+    m = re.search(r'href="(https?://download\.megaup\.net/\?url=[^"]+)"', html, re.IGNORECASE)
+    if not m:
+        m = re.search(r'href="(https?://[a-z0-9-]*\.?megaup\.net/[^"]+)"', html, re.IGNORECASE)
+    if m:
+        direct = m.group(1)
+        fname = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]) or "megaup_file"
+        return ExtractedHostLink(host="megaup", direct_url=direct, filename=fname, headers={"Referer": final_url})
+    return ExtractedHostLink(host="megaup", direct_url=final_url, filename="megaup_file")
 
 
 def _decode_bunkr_xor_url(enc_b64: str, timestamp: int) -> str:
@@ -828,6 +885,10 @@ async def resolve_host_link(url: str) -> ExtractedHostLink | None:
             res = await _extract_krakenfiles(url)
         elif host == "1fichier":
             res = await _extract_1fichier(url)
+        elif host == "transfer":
+            res = await _extract_transfer_it(url)
+        elif host == "megaup":
+            res = await _extract_megaup(url)
         elif host == "bunkr":
             res = await _extract_bunkr(url)
         elif host == "mega":

@@ -398,7 +398,7 @@ class TestAnimeYTAndCompucaliTV(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(post.season_number, 5)
             self.assertEqual(post.episode_number, 16)
             self.assertEqual(post.series_title, "Breaking Bad (2008)")
-            self.assertEqual(post.poster_url, "https://compucalitv.tv/thumbs/bb_hd.webp")
+            self.assertEqual(post.poster_url, "https://compucalitv.tv/wp-content/uploads/thumbs/bb_hd.webp")
             self.assertEqual(len(post.player_sources), 1)
             self.assertEqual(len(post.downloads), 1)
 
@@ -465,7 +465,7 @@ class TestAnimeYTAndCompucaliTV(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cat.available_resolutions, ["1080p", "720p"])
             self.assertGreater(cat.sample_episode_bytes, 1024**3)
             self.assertEqual(cat.estimated_total_bytes, cat.sample_episode_bytes * 4)
-            self.assertEqual(cat.poster_url, "https://compucalitv.tv/thumbs/bb_hd.webp")
+            self.assertEqual(cat.poster_url, "https://compucalitv.tv/wp-content/uploads/thumbs/bb_hd.webp")
 
             probe = await uploader.probe_url_info(series_url, Path("/tmp/bin"))
             self.assertEqual(probe.qualities, [])

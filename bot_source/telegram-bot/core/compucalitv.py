@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import html
 import logging
 import re
 import time
@@ -99,12 +100,25 @@ class CompucaliPost:
     overview: str = ""
     year: str = ""
     poster_url: str = ""
+    backdrop_url: str = ""
     season_number: int = 0
     episode_number: int = 0
     series_title: str = ""
+    genres: list[str] = field(default_factory=list)
+    languages: list[str] = field(default_factory=list)
+    servers: list[str] = field(default_factory=list)
     player_sources: list[CompucaliPlayerSource] = field(default_factory=list)
     downloads: list[CompucaliDownloadSource] = field(default_factory=list)
     episodes: list[CompucaliEpisodeInfo] = field(default_factory=list)
+
+
+_COMPUCALI_GENRES_MAP = {
+    26: "Acción", 9306: "Action & Adventure", 51: "Animación", 25: "Aventura", 158: "Bélica",
+    27: "Ciencia ficción", 192: "Comedia", 136: "Crimen", 23209: "Documental", 157: "Drama",
+    52: "Familia", 86: "Fantasía", 404: "Historia", 9307: "Kids", 249: "Misterio",
+    307: "Música", 9496: "Película de TV", 15487: "Reality", 215: "Romance", 9334: "Sci-Fi & Fantasy",
+    23714: "Soap", 87: "Suspense", 48809: "Talk", 422: "Terror", 9582: "War & Politics", 1594: "Western"
+}
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -116,16 +130,35 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
+def _resolve_genres(raw_genres: Any) -> list[str]:
+    names: list[str] = []
+    if not isinstance(raw_genres, list):
+        return names
+    for g in raw_genres:
+        if isinstance(g, (int, str)):
+            try:
+                gid = int(g)
+                if gid in _COMPUCALI_GENRES_MAP and _COMPUCALI_GENRES_MAP[gid] not in names:
+                    names.append(_COMPUCALI_GENRES_MAP[gid])
+            except ValueError:
+                pass
+        elif isinstance(g, dict):
+            n = str(g.get("name") or g.get("title") or "").strip()
+            if n and n not in names:
+                names.append(n)
+    return names
+
+
 def _extract_compucali_poster(raw: dict[str, Any]) -> str:
     """Extrae la URL de carátula/póster desde las variantes del REST API de CompucaliTV."""
     candidates: list[str] = []
     images = raw.get("images")
     if isinstance(images, dict):
-        for k in ("poster", "thumbnail", "thumb", "backdrop", "cover"):
+        for k in ("poster", "thumbnail", "thumb", "cover"):
             val = images.get(k)
             if isinstance(val, str) and val.strip():
                 candidates.append(val.strip())
-    for k in ("poster_url", "poster", "poster_path", "image", "thumbnail", "thumb", "backdrop_path"):
+    for k in ("poster_url", "poster", "poster_path", "image", "thumbnail", "thumb", "backdrop_path", "still_path"):
         val = raw.get(k)
         if isinstance(val, str) and val.strip():
             candidates.append(val.strip())
@@ -137,6 +170,31 @@ def _extract_compucali_poster(raw: dict[str, Any]) -> str:
         if cand.startswith("/"):
             if re.match(r"^/[A-Za-z0-9]{15,}\.(?:jpg|jpeg|png|webp)", cand, re.IGNORECASE):
                 return f"https://image.tmdb.org/t/p/w500{cand}"
+            if cand.startswith(("/thumbs/", "/backdrops/", "/logos/")):
+                return f"{COMPUCALI_BASE}/wp-content/uploads{cand}"
+            return f"{COMPUCALI_BASE}{cand}"
+    return ""
+
+
+def _extract_compucali_backdrop(raw: dict[str, Any]) -> str:
+    images = raw.get("images")
+    if isinstance(images, dict):
+        val = images.get("backdrop") or images.get("cover")
+        if isinstance(val, str) and val.strip():
+            cand = val.strip()
+            if cand.startswith(("http://", "https://")):
+                return cand
+            if cand.startswith("/"):
+                if cand.startswith(("/thumbs/", "/backdrops/", "/logos/")):
+                    return f"{COMPUCALI_BASE}/wp-content/uploads{cand}"
+                return f"{COMPUCALI_BASE}{cand}"
+    cand = str(raw.get("backdrop_path") or "").strip()
+    if cand:
+        if cand.startswith(("http://", "https://")):
+            return cand
+        if cand.startswith("/"):
+            if cand.startswith(("/thumbs/", "/backdrops/", "/logos/")):
+                return f"{COMPUCALI_BASE}/wp-content/uploads{cand}"
             return f"{COMPUCALI_BASE}{cand}"
     return ""
 
@@ -617,10 +675,15 @@ async def fetch_compucalitv_post(url: str, *, force_refresh: bool = False) -> Co
     if not poster_url and single_data.get("still_path"):
         poster_url = _extract_compucali_poster({"poster_path": single_data.get("still_path")})
 
-    overview = str(single_data.get("overview") or serie_data.get("overview") or "").strip()
+    raw_overview = str(single_data.get("overview") or serie_data.get("overview") or "").strip()
+    overview = html.unescape(re.sub(r"<[^>]+>", "", raw_overview)).strip()
     rating = str(single_data.get("rating") or serie_data.get("rating") or single_data.get("vote_average") or "").strip()
     orig_title = str(single_data.get("original_title") or serie_data.get("original_title") or "").strip()
     resolved_slug = str(single_data.get("slug") or slug)
+    genres = _resolve_genres(single_data.get("genres") or serie_data.get("genres"))
+    backdrop_url = _extract_compucali_backdrop(serie_data) or _extract_compucali_backdrop(single_data)
+    languages = sorted(list({dl.lang for dl in downloads if dl.lang}))
+    servers = sorted(list({dl.provider for dl in downloads if dl.provider}))
 
     post = CompucaliPost(
         post_id=post_id,
@@ -634,9 +697,13 @@ async def fetch_compucalitv_post(url: str, *, force_refresh: bool = False) -> Co
         overview=overview,
         year=single_year,
         poster_url=poster_url,
+        backdrop_url=backdrop_url,
         season_number=_safe_int(single_data.get("season_number")),
         episode_number=_safe_int(single_data.get("episode_number")),
         series_title=str(serie_data.get("title") or "").strip(),
+        genres=genres,
+        languages=languages,
+        servers=servers,
         player_sources=player_sources,
         downloads=downloads,
         episodes=episodes,
@@ -762,12 +829,14 @@ def rank_compucalitv_sources(
         "pixeldrain": 0,
         "gofile": 1,
         "mediafire": 2,
-        "buzzheavier": 3,
-        "gdrive": 4,
-        "dropbox": 5,
-        "krakenfiles": 6,
-        "1fichier": 7,
-        "mega": 8,
+        "mega": 3,
+        "transfer": 4,
+        "megaup": 5,
+        "buzzheavier": 6,
+        "gdrive": 7,
+        "dropbox": 8,
+        "krakenfiles": 9,
+        "1fichier": 12,
     }
     direct_hosts: list[tuple[int, int, int, str]] = []
     magnets: list[str] = []
@@ -795,3 +864,133 @@ def rank_compucalitv_sources(
             seen_hosts.append(u)
 
     return embeds, seen_hosts, magnets
+
+
+@dataclass(slots=True)
+class CompucaliCatalogItem:
+    post_id: int
+    title: str
+    original_title: str
+    slug: str
+    post_type: str
+    url: str
+    year: str = ""
+    rating: str = ""
+    poster_url: str = ""
+    overview: str = ""
+    genres: list[str] = field(default_factory=list)
+
+
+async def fetch_compucalitv_estrenos(category: str = "all", page: int = 1) -> list[CompucaliCatalogItem]:
+    """Obtiene los estrenos o listados por categoría desde los endpoints REST de CompucaliTV."""
+    type_map = {
+        "movies": "movies",
+        "tvshows": "tvshows",
+        "animes": "animes",
+        "all": "movies",
+    }
+    pt = type_map.get(category.lower(), "movies")
+    endpoint = "/sliders" if page == 1 and category == "featured" else "/listing"
+    params = {"post_type": pt, "order": "latest", "page": page}
+    if category == "featured":
+        params = {"type": pt, "listing": 0}
+
+    data = await _fetch_api_json(endpoint, params)
+    if not isinstance(data, dict) or data.get("error"):
+        data = await _fetch_api_json("/listing", {"post_type": pt, "order": "latest", "page": page})
+
+    raw_posts = []
+    if isinstance(data, dict):
+        d_val = data.get("data")
+        if isinstance(d_val, list):
+            raw_posts = d_val
+        elif isinstance(d_val, dict) and isinstance(d_val.get("posts"), list):
+            raw_posts = d_val["posts"]
+
+    out: list[CompucaliCatalogItem] = []
+    for raw in raw_posts:
+        if not isinstance(raw, dict):
+            continue
+        pid = _safe_int(raw.get("_id") or raw.get("id"))
+        slug = str(raw.get("slug") or "").strip()
+        title = str(raw.get("title") or "").strip()
+        if pid <= 0 or not slug or not title:
+            continue
+        ptype = str(raw.get("type") or pt)
+        rel = str(raw.get("release_date") or "")
+        m_yr = re.search(r"((?:19|20)\d{2})", f"{title} {rel}")
+        out.append(
+            CompucaliCatalogItem(
+                post_id=pid,
+                title=html.unescape(title),
+                original_title=html.unescape(str(raw.get("original_title") or "").strip()),
+                slug=slug,
+                post_type=ptype,
+                url=build_compucalitv_url(ptype, slug),
+                year=m_yr.group(1) if m_yr else "",
+                rating=str(raw.get("rating") or "").strip(),
+                poster_url=_extract_compucali_poster(raw),
+                overview=html.unescape(re.sub(r"<[^>]+>", "", str(raw.get("overview") or ""))).strip(),
+                genres=_resolve_genres(raw.get("genres")),
+            )
+        )
+    return out
+
+
+async def fetch_compucalitv_ranking(period: str = "week") -> list[CompucaliCatalogItem]:
+    """Obtiene el ranking / tops de CompucaliTV (today, week, month)."""
+    p = period.lower()
+    if p not in {"today", "week", "month"}:
+        p = "week"
+    data = await _fetch_api_json("/tops", {"range": p})
+    raw_posts = data.get("data") if isinstance(data, dict) and not data.get("error") else []
+    if not isinstance(raw_posts, list):
+        raw_posts = []
+
+    out: list[CompucaliCatalogItem] = []
+    for raw in raw_posts:
+        if not isinstance(raw, dict):
+            continue
+        pid = _safe_int(raw.get("_id") or raw.get("id"))
+        slug = str(raw.get("slug") or "").strip()
+        title = str(raw.get("title") or "").strip()
+        if pid <= 0 or not slug or not title:
+            continue
+        ptype = str(raw.get("type") or "movies")
+        out.append(
+            CompucaliCatalogItem(
+                post_id=pid,
+                title=html.unescape(title),
+                original_title=html.unescape(str(raw.get("original_title") or "").strip()),
+                slug=slug,
+                post_type=ptype,
+                url=build_compucalitv_url(ptype, slug),
+                year=str(raw.get("year") or "").strip(),
+                rating=str(raw.get("rating") or "").strip(),
+                poster_url=_extract_compucali_poster(raw),
+                overview=html.unescape(re.sub(r"<[^>]+>", "", str(raw.get("overview") or ""))).strip(),
+                genres=_resolve_genres(raw.get("genres")),
+            )
+        )
+    return out
+
+
+def parse_compucalitv_catalog_route(url: str) -> str | None:
+    """Identifica si una URL se refiere a la portada de CompucaliTV o rutas de catálogo por categoría."""
+    parsed = urlparse((url or "").strip())
+    if not is_compucalitv_url(url):
+        return None
+    segs = [s.lower() for s in parsed.path.split("/") if s.strip()]
+    if not segs:
+        return "estrenos"
+    if len(segs) == 1:
+        s0 = segs[0]
+        if s0 in {"peliculas", "pelicula"}:
+            return "movies"
+        if s0 in {"series", "serie"}:
+            return "tvshows"
+        if s0 in {"animes", "anime"}:
+            return "animes"
+        if s0 in {"tops", "ranking", "top"}:
+            return "ranking"
+    return None

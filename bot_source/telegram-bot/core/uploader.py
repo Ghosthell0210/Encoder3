@@ -2629,26 +2629,14 @@ async def download_from_url(
                     ccv_errs.append(str(exc)[:120])
                 return None
 
-            prefer_high_dl = bool((max_height and max_height >= 1440) or not embeds)
-            if prefer_high_dl:
-                for h_u in host_urls[:4]:
-                    res = await _try_ccv_host(h_u)
-                    if res is not None:
-                        return _apply_curated_filename(res, ccv_post.title, filename_hint)
-                for e_u in embeds[:4]:
-                    res = await _try_ccv_embed(e_u)
-                    if res is not None:
-                        return _apply_curated_filename(res, ccv_post.title, filename_hint)
-            else:
-                for e_u in embeds[:4]:
-                    res = await _try_ccv_embed(e_u)
-                    if res is not None:
-                        return _apply_curated_filename(res, ccv_post.title, filename_hint)
-                for h_u in host_urls[:4]:
-                    res = await _try_ccv_host(h_u)
-                    if res is not None:
-                        return _apply_curated_filename(res, ccv_post.title, filename_hint)
-
+            for h_u in host_urls[:8]:
+                res = await _try_ccv_host(h_u)
+                if res is not None:
+                    return _apply_curated_filename(res, ccv_post.title, filename_hint)
+            for e_u in embeds[:4]:
+                res = await _try_ccv_embed(e_u)
+                if res is not None:
+                    return _apply_curated_filename(res, ccv_post.title, filename_hint)
             for mag_u in magnet_urls[:2]:
                 res = await _try_ccv_magnet(mag_u)
                 if res is not None:

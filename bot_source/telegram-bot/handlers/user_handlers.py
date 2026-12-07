@@ -28,15 +28,20 @@ from core.archive_tools import (
 try:
     from core.compucalitv import (
         CompucaliSearchResult,
+        fetch_compucalitv_estrenos,
         fetch_compucalitv_post,
+        fetch_compucalitv_ranking,
         is_compucalitv_series_url,
         is_compucalitv_url,
+        parse_compucalitv_catalog_route,
         parse_compucalitv_url,
         search_compucalitv,
     )
 except ImportError:
     CompucaliSearchResult = Any  # type: ignore
     fetch_compucalitv_post = None  # type: ignore
+    fetch_compucalitv_estrenos = None  # type: ignore
+    fetch_compucalitv_ranking = None  # type: ignore
     search_compucalitv = None  # type: ignore
     def is_compucalitv_url(url: str) -> bool:  # type: ignore
         return False
@@ -44,6 +49,8 @@ except ImportError:
         return False
     def parse_compucalitv_url(url: str) -> tuple[str, str]:  # type: ignore
         return "", ""
+    def parse_compucalitv_catalog_route(url: str) -> str | None:  # type: ignore
+        return None
 
 try:
     from core.animeyt import (
@@ -91,7 +98,7 @@ from core.ui_helpers import (
     SERIES_RESOLUTION_CYCLE,
     build_channels_keyboard,
     build_animeyt_search_keyboard,
-    build_compucali_search_keyboard,
+    build_compucali_catalog_keyboard,
     build_compress_options_keyboard,
     build_host_folder_keyboard,
     build_ls_keyboard,
@@ -101,13 +108,16 @@ from core.ui_helpers import (
     build_sniffer_chapters_keyboard,
     build_unified_search_keyboard,
     build_url_quality_keyboard,
+    format_compucali_ficha_caption,
     format_parts_mode_label,
     format_series_res_label,
     human_duration,
     human_size,
     safe_code,
+    safe_edit_panel,
     safe_edit_text,
     safe_reply_text,
+    safe_send_photo_card,
 )
 from core.unified_search import UnifiedSearchItem, search_unified
 from core.uploader import UrlProbeResult, download_from_url, is_non_video_file, probe_url_info
@@ -245,6 +255,22 @@ def register_user_handlers(
     async def cmd_id(_client: Client, message: Message) -> None:
         uid = message.from_user.id if message.from_user else 0
         await message.reply_text(f"🆔 Tu ID de Telegram es: `{uid}`\n💬 Chat ID: `{message.chat.id}`")
+
+    @app.on_message(filters.command(["estrenos", "novedades"]) & filters.private)
+    async def cmd_estrenos(_client: Client, message: Message) -> None:
+        if not await _authorized(message):
+            return
+        items = await fetch_compucalitv_estrenos(category="all", page=1)
+        kb = build_compucali_catalog_keyboard(items, "movies", page=0)
+        await safe_send_photo_card(message, items[0].poster_url if items else "", f"🔥 **Estrenos recientes en CompucaliTV**\n{DIVIDER}", reply_markup=kb)
+
+    @app.on_message(filters.command(["ranking", "top"]) & filters.private)
+    async def cmd_ranking(_client: Client, message: Message) -> None:
+        if not await _authorized(message):
+            return
+        items = await fetch_compucalitv_ranking(period="week")
+        kb = build_compucali_catalog_keyboard(items, "ranking", page=0)
+        await safe_send_photo_card(message, items[0].poster_url if items else "", f"🏆 **Ranking y Tendencias (Semana)**\n{DIVIDER}", reply_markup=kb)
 
     @app.on_message(filters.command("stats"))
     async def cmd_stats(_client: Client, message: Message) -> None:
@@ -3185,3 +3211,37 @@ def register_user_handlers(
         elif act == "stop_dvr":
             ok = queue_mgr.stop_dvr_job(job_id)
             await query.answer("Deteniendo grabación DVR y procesando..." if ok else "DVR no activo.")
+
+    @app.on_callback_query(filters.regex(r"^est:"))
+    async def cb_estrenos(_client: Client, query: CallbackQuery) -> None:
+        if not await _authorized(query):
+            return
+        parts = (query.data or "").split(":")
+        if len(parts) < 2 or parts[1] == "cancel":
+            with contextlib.suppress(Exception):
+                await query.message.delete()
+            await query.answer("Cerrado.")
+            return
+        if parts[1] == "noop":
+            await query.answer()
+            return
+        cat = parts[1]
+        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        items = await fetch_compucalitv_estrenos(category=cat, page=page + 1)
+        kb = build_compucali_catalog_keyboard(items, cat, page=page)
+        await safe_edit_panel(query.message, f"🔥 **Estrenos ({cat.upper()})**\n{DIVIDER}", reply_markup=kb)
+        await query.answer()
+
+    @app.on_callback_query(filters.regex(r"^rnk:"))
+    async def cb_ranking(_client: Client, query: CallbackQuery) -> None:
+        if not await _authorized(query):
+            return
+        parts = (query.data or "").split(":")
+        if len(parts) < 2:
+            return
+        period = parts[1]
+        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        items = await fetch_compucalitv_ranking(period=period)
+        kb = build_compucali_catalog_keyboard(items, "ranking", page=page)
+        await safe_edit_panel(query.message, f"🏆 **Ranking Top ({period.upper()})**\n{DIVIDER}", reply_markup=kb)
+        await query.answer()

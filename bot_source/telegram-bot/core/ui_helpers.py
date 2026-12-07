@@ -1122,3 +1122,157 @@ def build_host_folder_keyboard(
     rows.append([InlineKeyboardButton("❌ Cancelar", callback_data=f"fld:cancel:{job_id}")])
     return InlineKeyboardMarkup(rows)
 
+
+def format_compucali_ficha_caption(post: Any) -> str:
+    """Construye la ficha completa con foto, título, original, idioma, géneros y servidores."""
+    title = str(getattr(post, "title", "") or "Película / Serie")
+    orig = str(getattr(post, "original_title", "") or "")
+    ptype = str(getattr(post, "post_type", "movies"))
+    type_badge = "🎬 Película" if ptype == "movies" else ("📺 Serie" if ptype == "tvshows" else "🍥 Anime")
+    year = str(getattr(post, "year", "") or "")
+    rating = str(getattr(post, "rating", "") or "")
+    runtime = int(getattr(post, "runtime_min", 0) or 0)
+    genres = getattr(post, "genres", []) or []
+    langs = getattr(post, "languages", []) or []
+    servers = getattr(post, "servers", []) or []
+    overview = str(getattr(post, "overview", "") or "").strip()
+
+    lines = [f"🎥 **{title}**" + (f" (`{year}`)" if year else "")]
+    if orig and orig.lower() != title.lower():
+        lines.append(f"🏷 *Título original:* `{orig}`")
+
+    meta_parts = [type_badge]
+    if rating:
+        meta_parts.append(f"⭐ `{rating}`")
+    if runtime > 0:
+        meta_parts.append(f"⏱ `{runtime} min`")
+    lines.append(" · ".join(meta_parts))
+
+    if genres:
+        lines.append(f"🎭 **Géneros:** `{', '.join(genres)}`")
+    if langs:
+        lines.append(f"🗣 **Idioma(s):** `{', '.join(langs)}`")
+    if servers:
+        lines.append(f"🔌 **Servidores:** `{', '.join(servers[:8])}`")
+
+    if overview:
+        syn = overview[:380] + "..." if len(overview) > 380 else overview
+        lines.append(f"\n📖 **Sinopsis:**\n{syn}")
+
+    txt = "\n".join(lines)
+    if len(txt) > 1020:
+        txt = txt[:1015] + "..."
+    return txt
+
+
+async def safe_send_photo_card(
+    message: Any,
+    photo_url: str,
+    caption: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> Any:
+    """Envía una foto con caption y teclado, cayendo a texto si falla o no hay cliente de fotos."""
+    if photo_url and hasattr(message, "reply_photo"):
+        try:
+            return await message.reply_photo(
+                photo=photo_url,
+                caption=caption,
+                parse_mode="Markdown",
+                reply_markup=reply_markup,
+            )
+        except Exception:
+            pass
+    return await message.reply_text(
+        text=caption,
+        parse_mode="Markdown",
+        reply_markup=reply_markup,
+        disable_web_page_preview=False,
+    )
+
+
+async def safe_edit_panel(
+    query_message: Any,
+    caption_or_text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    photo_url: str | None = None,
+) -> None:
+    """Edita un panel interactivo manejando tanto mensajes con foto (edit_caption) como de texto (edit_text)."""
+    has_photo = bool(getattr(query_message, "photo", None) or getattr(query_message, "caption", None))
+    if has_photo and hasattr(query_message, "edit_caption"):
+        try:
+            await query_message.edit_caption(
+                caption=caption_or_text,
+                parse_mode="Markdown",
+                reply_markup=reply_markup,
+            )
+            return
+        except Exception:
+            pass
+    if hasattr(query_message, "edit_text"):
+        try:
+            await query_message.edit_text(
+                text=caption_or_text,
+                parse_mode="Markdown",
+                reply_markup=reply_markup,
+                disable_web_page_preview=False,
+            )
+            return
+        except Exception:
+            pass
+
+
+def build_compucali_catalog_keyboard(
+    items: list[Any],
+    route_type: str,
+    page: int = 0,
+    per_page: int = 6,
+) -> InlineKeyboardMarkup:
+    """Teclado interactivo para /estrenos y /ranking."""
+    total = len(items)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_items = items[start : start + per_page]
+
+    def _btn_lbl(r: str, lbl: str) -> str:
+        return f"✅ {lbl}" if route_type == r else lbl
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(_btn_lbl("movies", "Películas"), callback_data="est:movies:0"),
+            InlineKeyboardButton(_btn_lbl("tvshows", "Series"), callback_data="est:tvshows:0"),
+            InlineKeyboardButton(_btn_lbl("animes", "Animes"), callback_data="est:animes:0"),
+        ],
+        [
+            InlineKeyboardButton(_btn_lbl("ranking", "Ranking Top"), callback_data="rnk:week:0"),
+        ]
+    ]
+
+    for it in slice_items:
+        title = getattr(it, "title", "Título")
+        yr = getattr(it, "year", "")
+        lbl = f"🎬 {title}" + (f" ({yr})" if yr else "")
+        post_id = getattr(it, "post_id", 0)
+        slug = getattr(it, "slug", "")
+        ptype = getattr(it, "post_type", "movies")
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    lbl[:52],
+                    callback_data=f"ccv:pick:{ptype}:{post_id}:{slug[:32]}",
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"est:{route_type}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data="est:noop"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"est:{route_type}:{page + 1}"))
+        rows.append(nav)
+
+    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data="est:cancel")])
+    return InlineKeyboardMarkup(rows)
+

@@ -258,10 +258,13 @@ async def download_gofile_via_browser(
                 await asyncio.wait_for(contents_ready.wait(), timeout=35.0)
 
             data = captured.get("data") or {}
-            children = data.get("children") if isinstance(data, dict) else {}
             target_link = ""
-            if isinstance(children, dict):
-                for child in children.values():
+            if isinstance(data, dict) and data.get("type") == "file" and data.get("link"):
+                target_link = str(data.get("link") or "")
+            else:
+                children = data.get("children") if isinstance(data, dict) else {}
+                child_iter = children.values() if isinstance(children, dict) else (children if isinstance(children, list) else [])
+                for child in child_iter:
                     if not isinstance(child, dict) or child.get("type") == "folder":
                         continue
                     link = str(child.get("link") or "")

@@ -117,6 +117,8 @@ USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("start", "Inicio rápido y menú principal"),
     BotCommand("buscar", "Buscar en CompucaliTV y AnimeYT"),
     BotCommand("anime", "Buscar anime directo en AnimeYT"),
+    BotCommand("estrenos", "Ver estrenos de películas, series y animes"),
+    BotCommand("ranking", "Ver ranking y tendencias de CompucaliTV"),
     BotCommand("help", "Guía de uso y lista de comandos"),
     BotCommand("leech", "Modo Leech o /leech <url> (bajar sin comprimir)"),
     BotCommand("ls", "Explorar archivos del servidor y descomprimir"),
