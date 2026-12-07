@@ -8,7 +8,10 @@ Mega se descarga con core/mega_dl.py (contenido cifrado, no es un enlace directo
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import hashlib
+import html as html_lib
 import json
 import logging
 import os
@@ -16,6 +19,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import aiohttp
@@ -187,12 +191,42 @@ async def _extract_mediafire(url: str) -> ExtractedHostLink:
     status, html, _, final_url = await _http_get_text(url)
     if status >= 400:
         raise RuntimeError(f"MediaFire devolvió HTTP {status}.")
-    m = re.search(r'href="(https?://download\d+\.mediafire\.com/[^"]+)"', html)
-    if not m:
-        m = re.search(r'aria-label="Download file"\s+href="([^"]+)"', html)
-    if not m:
+    low = html.lower()
+    if "just a moment" in low and "cf-browser-verification" in low:
+        raise HostLinkError("MediaFire bloqueó la petición con desafío Cloudflare.")
+
+    direct = ""
+    # 1) Botón principal de descarga (independiente del orden de atributos)
+    for m_btn in re.finditer(r"<a\b([^>]+)>", html, re.IGNORECASE):
+        attrs = m_btn.group(1)
+        if 'id="downloadButton"' in attrs or 'aria-label="Download file"' in attrs or "download_link" in attrs:
+            m_scr = re.search(r'data-scrambled-url="([^"]+)"', attrs, re.IGNORECASE)
+            if m_scr:
+                with contextlib.suppress(Exception):
+                    decoded = base64.b64decode(m_scr.group(1)).decode("utf-8", errors="ignore").strip()
+                    if decoded.startswith(("http://", "https://")):
+                        direct = decoded
+                        break
+            m_href = re.search(r'href="(https?://[^"]+)"', attrs, re.IGNORECASE)
+            if m_href and "mediafire.com/file" not in m_href.group(1).lower():
+                direct = html_lib.unescape(m_href.group(1))
+                break
+
+    # 2) Patrón directo de servidores downloadXXXX.mediafire.com
+    if not direct:
+        m = re.search(r'href="(https?://download\d+\.mediafire\.com/[^"]+)"', html, re.IGNORECASE)
+        if m:
+            direct = html_lib.unescape(m.group(1))
+    if not direct:
+        m_scr = re.search(r'data-scrambled-url="([A-Za-z0-9+/=]{16,})"', html)
+        if m_scr:
+            with contextlib.suppress(Exception):
+                decoded = base64.b64decode(m_scr.group(1)).decode("utf-8", errors="ignore").strip()
+                if decoded.startswith(("http://", "https://")):
+                    direct = decoded
+
+    if not direct:
         raise RuntimeError("No se encontró el enlace directo en la página de MediaFire.")
-    direct = m.group(1)
     fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "mediafire_video.mp4"
     return ExtractedHostLink(host="mediafire", direct_url=direct, filename=fname, headers={"Referer": final_url})
 
@@ -218,6 +252,10 @@ async def _extract_pixeldrain(url: str) -> ExtractedHostLink:
 
 class GofileError(HostLinkError):
     """Fallo controlado al resolver un enlace de GoFile."""
+
+
+class BrowserDownloadRequiredError(HostLinkError):
+    """El host requiere navegador Chromium (temporizador JS / SPA) para iniciar la descarga."""
 
 
 class GofileSaltError(GofileError):
@@ -452,19 +490,30 @@ async def _gofile_list(content_id: str) -> tuple[str, list[ExtractedHostLink]]:
         if not _gofile.token or not cached_items or cached_items[0].headers.get("Cookie") == f"accountToken={_gofile.token}":
             return cached[1], cached_items
 
-    token = await _get_gofile_token()
     out: list[ExtractedHostLink] = []
     try:
+        token = await _get_gofile_token()
         top = await _gofile_contents_api(content_id, token)
-    except GofileSaltError:
-        logger.warning("GoFile: sales caducadas; usando Chromium para leer %s.", content_id)
+    except GofileError as gf_err:
+        low_gf = str(gf_err).lower()
+        is_terminal_missing = (
+            "contraseña" in low_gf
+            or "no existe" in low_gf
+            or "eliminado" in low_gf
+        )
+        if not isinstance(gf_err, GofileSaltError) and is_terminal_missing:
+            raise
+        logger.warning(
+            "GoFile API fallback a Chromium para %s (%s).",
+            content_id,
+            str(gf_err)[:80],
+        )
         from core.gofile_browser import fetch_gofile_contents_via_browser
 
         top, token = await fetch_gofile_contents_via_browser(
             content_id, Path(__file__).resolve().parent.parent / "bin"
         )
         _gofile.token, _gofile.token_ts = token, time.time()
-        pending: list[tuple[str, str]] = []  # el navegador solo da el primer nivel
         _gofile_items_from_children(content_id, top, token, "", out)
     else:
         pending = _gofile_items_from_children(content_id, top, token, "", out)
@@ -642,14 +691,19 @@ async def _extract_transfer_it(url: str) -> ExtractedHostLink:
     status, html, _, final_url = await _http_get_text(url)
     if status >= 400:
         raise RuntimeError(f"Transfer.it devolvió HTTP {status}.")
-    m = re.search(r'href="(https?://[^"]+(?:download|dl|file)[^"]*)"', html, re.IGNORECASE)
+    m = re.search(
+        r'href="(https?://[^"]+(?:/download/|/dl/|download\?|\.(?:mp4|mkv|avi|rar|zip|7z))[^"]*)"',
+        html,
+        re.IGNORECASE,
+    )
     if not m:
-        m = re.search(r'(https?://[a-z0-9-]+\.transfer\.it/[^"\s<>]+)', html, re.IGNORECASE)
+        m = re.search(r'(https?://[a-z0-9-]+\.transfer\.it/(?:dl|download|file)/[^"\s<>]+)', html, re.IGNORECASE)
     if m:
-        direct = m.group(1)
-        fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "transfer_file"
-        return ExtractedHostLink(host="transfer", direct_url=direct, filename=fname, headers={"Referer": final_url})
-    return ExtractedHostLink(host="transfer", direct_url=final_url, filename="transfer_file")
+        direct = html_lib.unescape(m.group(1))
+        if direct.rstrip("/") != final_url.rstrip("/"):
+            fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "transfer_file"
+            return ExtractedHostLink(host="transfer", direct_url=direct, filename=fname, headers={"Referer": final_url})
+    raise BrowserDownloadRequiredError("Transfer.it requiere navegador Chromium para obtener el enlace de descarga.")
 
 
 async def _extract_megaup(url: str) -> ExtractedHostLink:
@@ -657,16 +711,19 @@ async def _extract_megaup(url: str) -> ExtractedHostLink:
     if status >= 400:
         raise RuntimeError(f"MegaUp devolvió HTTP {status}.")
     low = html.lower()
-    if "file not found" in low or "archivo no encontrado" in low or "deleted" in low:
+    if "file not found" in low or "archivo no encontrado" in low or "has been removed" in low:
         raise RuntimeError("El archivo no existe en MegaUp o fue eliminado.")
     m = re.search(r'href="(https?://download\.megaup\.net/\?url=[^"]+)"', html, re.IGNORECASE)
     if not m:
-        m = re.search(r'href="(https?://[a-z0-9-]*\.?megaup\.net/[^"]+)"', html, re.IGNORECASE)
+        m = re.search(r"window\.location(?:\.href)?\s*=\s*['\"](https?://[^'\"]+)['\"]", html, re.IGNORECASE)
+    if not m:
+        m = re.search(r'href="(https?://[^"]*megaup\.net/(?:download|dl)/[^"]+)"', html, re.IGNORECASE)
     if m:
-        direct = m.group(1)
-        fname = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]) or "megaup_file"
-        return ExtractedHostLink(host="megaup", direct_url=direct, filename=fname, headers={"Referer": final_url})
-    return ExtractedHostLink(host="megaup", direct_url=final_url, filename="megaup_file")
+        direct = html_lib.unescape(m.group(1))
+        if direct.rstrip("/") != final_url.rstrip("/"):
+            fname = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]) or "megaup_file"
+            return ExtractedHostLink(host="megaup", direct_url=direct, filename=fname, headers={"Referer": final_url})
+    raise BrowserDownloadRequiredError("MegaUp requiere navegador Chromium para esperar el temporizador de descarga.")
 
 
 def _decode_bunkr_xor_url(enc_b64: str, timestamp: int) -> str:
@@ -794,6 +851,52 @@ async def expand_host_folder(url: str, bin_dir: Path | None = None) -> HostFolde
             items=[HostFolderItem(name=n.name, size=n.size, url=n.url, rel_path=n.rel_path) for n in listing.nodes],
             skipped=listing.skipped,
         )
+    if host == "megaup" and "/folder/" in (urlparse(url).path or "").lower():
+        status, html, _, final_url = await _http_get_text(url)
+        if status >= 400:
+            return None
+        items: list[HostFolderItem] = []
+        m_load = re.search(r"loadImages\(\s*['\"]folder['\"]\s*,\s*['\"]?(\d+)['\"]?", html)
+        parsed_u = urlparse(final_url)
+        origin = f"{parsed_u.scheme}://{parsed_u.netloc}"
+        if m_load:
+            folder_id = m_load.group(1)
+            try:
+                timeout = aiohttp.ClientTimeout(total=20)
+                async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": _UA, "Referer": final_url}) as sess:
+                    async with sess.post(
+                        f"{origin}/account/ajax/load_files",
+                        data={"pageType": "folder", "nodeId": folder_id, "pageStart": "1", "perPage": "200", "filterOrderBy": "order_by_filename_asc"},
+                    ) as resp:
+                        payload = await resp.json(content_type=None)
+                        frag_html = str((payload or {}).get("html") or "")
+                        for m_link in re.finditer(
+                            r'href="(https?://(?:www\.)?megaup\.(?:net|to)/[A-Za-z0-9]+/([^"?#]+))"',
+                            frag_html,
+                            re.IGNORECASE,
+                        ):
+                            f_url = html_lib.unescape(m_link.group(1))
+                            f_name = unquote(m_link.group(2))
+                            if f_url not in {it.url for it in items}:
+                                items.append(HostFolderItem(name=f_name, size=0, url=f_url, rel_path=f_name))
+            except Exception as exc:
+                logger.debug("MegaUp folder ajax fallback HTML en %s: %s", url[:60], exc)
+        if not items:
+            for m_link in re.finditer(
+                r'href="(https?://(?:www\.)?megaup\.(?:net|to)/[A-Za-z0-9]{4,}/([^"?#]+))"',
+                html,
+                re.IGNORECASE,
+            ):
+                f_url = html_lib.unescape(m_link.group(1))
+                if "/folder/" in f_url.lower():
+                    continue
+                f_name = unquote(m_link.group(2))
+                if f_url not in {it.url for it in items}:
+                    items.append(HostFolderItem(name=f_name, size=0, url=f_url, rel_path=f_name))
+        if items:
+            m_title = re.search(r"<title>([^<]+)</title>", html, re.IGNORECASE)
+            title = html_lib.unescape(m_title.group(1)).split("-")[0].strip() if m_title else "MegaUp Folder"
+            return HostFolder(host="megaup", title=title or "MegaUp Folder", items=items)
     return None
 
 

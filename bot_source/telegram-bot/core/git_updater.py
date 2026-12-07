@@ -210,40 +210,125 @@ async def _sync_requirements(repo_root: Path) -> bool:
     return False
 
 
-_CATEGORY_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
+_FILE_SPECIFIC_HINTS: tuple[tuple[str, str], ...] = (
+    ("core/compucalitv.py", "🎬 CompucaliTV (fichas con póster/idioma, /estrenos, /ranking)"),
+    ("core/animeyt.py", "🌸 AnimeYT (episodios, idiomas y buscador)"),
+    ("core/gofile_browser.py", "🌐 Respaldo Chromium para GoFile, MegaUp y Transfer.it"),
+    ("core/host_extractors.py", "🔗 Extractores de servidores (GoFile 429, MegaUp, Transfer.it, MediaFire)"),
+    ("core/uploader.py", "⬇️⬆️ Descargas y subidas (progreso en vivo Buzzheavier/GoFile, HLS, .rar y embeds)"),
+    ("core/queue_manager.py", "⚙️ Cola de trabajos, progreso de subida >2GB y guardado /ls (48h)"),
+    ("core/archive_tools.py", "📁 Gestor /ls, retención automática 48h y extracción .zip/.rar/.7z"),
+    ("core/ui_helpers.py", "🖼️ Fichas multimedia con carátula y teclados interactivos"),
+    ("handlers/user_handlers.py", "💬 Comandos del bot (/estrenos, /ranking, /ls) y flujo de descarga"),
+    ("handlers/admin_handlers.py", "🛠️ Panel admin y actualizador GitHub"),
+    ("core/fast_transfer.py", "⚡ Transferencia MTProto acelerada en Telegram"),
+    ("core/ffmpeg_engine.py", "🎞️ Motor de compresión FFmpeg (x265/x264/AV1)"),
+    ("core/series_extractor.py", "📺 Catálogo de temporadas y capítulos en series"),
+    ("core/unified_search.py", "🔎 Buscador unificado CompucaliTV + AnimeYT + Donghuas (/buscar)"),
+    ("core/donghua_search.py", "🐉 Buscador en 3 webs de Donghua (SeriesDonghua, DonghuaLife y Xiansear)"),
+    ("core/live_monitor.py", "🔔 Monitor de directos y estrenos (/canales, /seguir)"),
+    ("core/web_sniffer.py", "🕸️ Sniffer web Chromium para streams protegidos"),
+    ("core/torrent_downloader.py", "🧲 Descargas Torrent y enlaces Magnet"),
+    ("core/git_updater.py", "🔄 Actualizador GitHub y reporte detallado de cambios"),
+    ("core/self_healer.py", "🩺 Auto-reparación al reiniciar y avisos en canal"),
+    ("core/net_guard.py", "🛡️ Guardia de red, DNS y proxies"),
+    ("bot.py", "🚀 Arranque y limpieza inicial de temporales"),
+)
+
+_NOISE_COMMIT_RE = re.compile(
+    r"^(?:merge\s+(?:pull request|branch|remote-tracking)|update(?:\s+files?)?|sync|wip|minor|fix|changes|cambios|actualizacion|actualización)[.!:\s-]*$",
+    re.IGNORECASE,
+)
+
+_DIFF_FEATURE_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (
-        ("fast_transfer", "uploader", "subida", "upload", "descarga", "download", "velocidad", "mtproto", "mega", "gofile"),
-        "⚡ Mejora en descargas y subidas",
+        ("upload_to_buzzheavier", "on_progress"),
+        "📊 Progreso en vivo (%, velocidad y ETA) al subir archivos >2GB a Buzzheavier y GoFile",
     ),
     (
-        ("sites/", "sniffer", "series", "animeyt", "compucali", "xiansear", "donghua", "buscar", "extractor"),
-        "🎬 Nuevas mejoras en buscador y extractores de sitios/series",
+        ("save_to_server", "register_workspace_ttl"),
+        "💾 Opción para guardar descargas/compresiones en el servidor (/ls) con auto-borrado a las 48h",
     ),
     (
-        ("torrent", "magnet", "libtorrent"),
-        "🧲 Ajustes en descargas Torrent/Magnet",
+        ("format_compucali_ficha_caption", "safe_send_photo_card"),
+        "🖼️ Ficha completa con póster, título original, idioma, géneros y sinopsis al seleccionar títulos",
     ),
     (
-        ("ffmpeg", "media_probe", "media_tools", "compres", "codec", "subtitle", "subtit"),
-        "🎞️ Mejoras en compresión y procesamiento de video",
+        ("download_gofile_via_browser", "download_via_browser_click", "BrowserDownloadRequiredError"),
+        "🌐 Respaldo automático vía Chromium para enlaces de GoFile (429), MegaUp y Transfer.it",
     ),
     (
-        ("handlers/", "ui_helpers", "live_monitor", "queue_manager", "canales", "comando"),
-        "✨ Nuevas funciones y mejoras en comandos del bot",
+        ("_curl_cffi_hls_download",),
+        "🎞️ Descarga HLS alternativa con curl_cffi ante errores 403 en embeds",
     ),
     (
-        ("bot.py", "config.py", "supervisor", "module_auditor", "net_guard", "antiflood", "self_healer", "doctor"),
-        "🛡️ Mejoras de estabilidad, arranque y protección de red",
+        ("_extract_ccv_archive_video", "www.compucalitv.com"),
+        "🗜️ Extracción automática de archivos .rar/.zip/.7z descargados desde CompucaliTV",
+    ),
+    (
+        ("parse_compucalitv_catalog_route", "cmd_estrenos", "cmd_ranking"),
+        "🔥 Soporte de /estrenos, /ranking y URLs principales de CompucaliTV en cualquier chat",
+    ),
+    (
+        ("search_donghuas", "search_seriesdonghua", "search_donghualife", "search_xiansear"),
+        "🐉 Buscador por texto ampliado a las 3 webs de Donghua (SeriesDonghua, DonghuaLife y Xiansear)",
     ),
 )
+
+
+def _extract_diff_highlights(diff_added_text: str) -> list[str]:
+    txt = diff_added_text or ""
+    if not txt.strip():
+        return []
+    highlights: list[str] = []
+    added_cmds: list[str] = []
+    for m in re.finditer(r"filters\.command\(\s*(?:\[([^\]]+)\]|[\"']([^\"']+)[\"'])\s*\)", txt):
+        raw_grp = m.group(1) or m.group(2) or ""
+        for cmd_m in re.finditer(r"[\"']([a-zA-Z0-9_]{2,20})[\"']", raw_grp):
+            c_name = f"/{cmd_m.group(1)}"
+            if c_name not in added_cmds:
+                added_cmds.append(c_name)
+    if added_cmds:
+        highlights.append(f"💬 Comandos actualizados: {', '.join(added_cmds[:8])}")
+
+    for tokens, desc in _DIFF_FEATURE_RULES:
+        if all(tok in txt for tok in tokens):
+            highlights.append(desc)
+    return highlights
+
+
+def _describe_changed_files(changed_files: list[str]) -> list[str]:
+    descriptions: list[str] = []
+    seen: set[str] = set()
+    norm_files = [f.replace("\\", "/").strip().lstrip("./") for f in changed_files if f and f.strip()]
+    non_test = [f for f in norm_files if not f.startswith("tests/") and "/tests/" not in f]
+    target_files = non_test or norm_files
+    for nf in target_files:
+        low = nf.lower()
+        matched_label = ""
+        for suffix, desc in _FILE_SPECIFIC_HINTS:
+            if low == suffix or low.endswith(f"/{suffix}"):
+                matched_label = desc
+                break
+        if not matched_label and "/sites/" in f"/{low}" and low.endswith(".py"):
+            site_name = Path(nf).stem.capitalize()
+            matched_label = f"🌐 Extractor de sitio: {site_name}"
+        if matched_label and matched_label not in seen:
+            seen.add(matched_label)
+            descriptions.append(matched_label)
+    return descriptions
 
 
 def summarize_update_changes(
     commit_subjects: list[str] | None = None,
     changed_files: list[str] | None = None,
     custom_note: str = "",
+    *,
+    commit_bodies: list[str] | None = None,
+    diff_added_text: str = "",
+    commit_sha: str = "",
 ) -> str:
-    """Construye un resumen breve y legible en español de lo que cambió en la actualización."""
+    """Construye un resumen concreto y legible en español con commits, funciones tocadas y módulos."""
     lines: list[str] = []
     seen_lines: set[str] = set()
 
@@ -252,44 +337,69 @@ def summarize_update_changes(
         if not clean:
             return
         bullet = clean if clean.startswith("•") else f"• {clean}"
-        key = bullet.lower()
-        if key not in seen_lines:
+        key = re.sub(r"[^a-z0-9áéíóúüñ]+", " ", bullet.lower()).strip()
+        if key and key not in seen_lines:
             seen_lines.add(key)
             lines.append(bullet)
 
     clean_custom = " ".join((custom_note or "").strip().split())
     if clean_custom:
-        _add_bullet(clean_custom[:220])
+        _add_bullet(f"📌 {clean_custom[:240]}")
 
     subjects = [
         " ".join(s.strip().split())
         for s in (commit_subjects or [])
         if s and s.strip()
     ]
-    files = [f.strip().lower() for f in (changed_files or []) if f and f.strip()]
-    haystack = "\n".join([*(s.lower() for s in subjects), *files])
+    for subj in subjects[:5]:
+        clean_s = subj.lstrip("-•* ").strip()
+        if clean_s and not _NOISE_COMMIT_RE.match(clean_s):
+            _add_bullet(f"📝 {clean_s[:170]}")
 
-    for keywords, label in _CATEGORY_HINTS:
-        if any(kw in haystack for kw in keywords):
-            _add_bullet(label)
-            if len(lines) >= 4:
+    for body in (commit_bodies or [])[:4]:
+        for raw_ln in str(body or "").splitlines():
+            clean_ln = " ".join(raw_ln.lstrip("-•* ").split()).strip()
+            if (
+                len(clean_ln) >= 8
+                and not _NOISE_COMMIT_RE.match(clean_ln)
+                and not clean_ln.lower().startswith(("signed-off-by:", "co-authored-by:"))
+            ):
+                _add_bullet(f"▪ {clean_ln[:170]}")
+            if len(lines) >= 6:
                 break
+        if len(lines) >= 6:
+            break
 
-    if subjects and len(lines) < 3:
-        for subj in subjects[:2]:
-            clean_s = subj.lstrip("-•* ").strip()
-            if clean_s and not clean_s.lower().startswith(("merge pull request", "merge branch")):
-                _add_bullet(f"📝 {clean_s[:140]}")
+    for hl in _extract_diff_highlights(diff_added_text):
+        _add_bullet(hl)
+        if len(lines) >= 8:
+            break
+
+    file_descs = _describe_changed_files(changed_files or [])
+    for fd in file_descs:
+        _add_bullet(fd)
+        if len(lines) >= 8:
+            break
+
+    files_clean = sorted({f.replace("\\", "/").strip().lstrip("./") for f in (changed_files or []) if f and f.strip()})
+    if files_clean:
+        short_names = [Path(f).name for f in files_clean if not f.startswith("tests/")][:6]
+        if not short_names:
+            short_names = [Path(f).name for f in files_clean][:6]
+        extra_cnt = max(0, len(files_clean) - len(short_names))
+        more = f" (+{extra_cnt} más)" if extra_cnt > 0 else ""
+        sha_tag = f" · `{commit_sha[:7]}`" if commit_sha else ""
+        _add_bullet(f"📦 Archivos ({len(files_clean)}{sha_tag}): {', '.join(short_names)}{more}")
 
     if not lines:
-        _add_bullet("🔧 Ajustes generales y mejoras de rendimiento")
+        _add_bullet("🔧 Sincronización de mantenimiento desde GitHub")
 
-    return "\n".join(lines[:4])
+    return "\n".join(lines[:9])
 
 
 def format_update_channel_announcement(summary_text: str) -> str:
-    """Da formato breve y claro al aviso de actualización para el canal de resultados."""
-    body = (summary_text or "").strip() or "• 🔧 Ajustes generales y mejoras de rendimiento"
+    """Da formato claro y específico al aviso de actualización para el canal de resultados."""
+    body = (summary_text or "").strip() or "• 🔧 Sincronización de mantenimiento desde GitHub"
     return (
         "🆕 **Bot Actualizado**\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
@@ -311,8 +421,28 @@ async def get_current_git_sha(repo_root: Path, app_dir: Path | None = None) -> s
     return ""
 
 
+async def _collect_git_diff_added(repo_dir: Path, before_sha: str, after_sha: str) -> str:
+    """Extrae líneas añadidas relevantes del diff git para identificar mejoras concretas."""
+    if not after_sha:
+        return ""
+    if before_sha and before_sha != after_sha:
+        c_ok, _, _ = await _run_git(repo_dir, "cat-file", "-t", before_sha)
+        if c_ok == 0:
+            code, diff_out, _ = await _run_git(
+                repo_dir, "diff", "-U0", "--no-color", before_sha, after_sha, "--", "*.py"
+            )
+            if code == 0 and diff_out:
+                added = [ln[1:] for ln in diff_out.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
+                return "\n".join(added)[:20_000]
+    code_show, show_out, _ = await _run_git(repo_dir, "show", "--pretty=", "-U0", "--no-color", after_sha, "--", "*.py")
+    if code_show == 0 and show_out:
+        added = [ln[1:] for ln in show_out.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
+        return "\n".join(added)[:20_000]
+    return ""
+
+
 async def build_git_range_summary(base_dir: Path, before_sha: str = "", after_sha: str = "HEAD") -> str:
-    """Genera resumen de cambios leyendo commits y archivos tocados entre dos revisiones git."""
+    """Genera resumen específico leyendo commits, cuerpo, diff y archivos tocados entre revisiones git."""
     if not shutil.which("git"):
         return summarize_update_changes()
     repo_dir: Path | None = None
@@ -324,11 +454,15 @@ async def build_git_range_summary(base_dir: Path, before_sha: str = "", after_sh
         return summarize_update_changes()
 
     subjects: list[str] = []
+    bodies: list[str] = []
     files: list[str] = []
     if before_sha and before_sha != after_sha:
-        c1, out_s, _ = await _run_git(repo_dir, "log", "--no-merges", "--pretty=%s", "-n", "6", f"{before_sha}..{after_sha}")
+        c1, out_s, _ = await _run_git(repo_dir, "log", "--no-merges", "--pretty=%s", "-n", "8", f"{before_sha}..{after_sha}")
         if c1 == 0 and out_s:
             subjects = [ln.strip() for ln in out_s.splitlines() if ln.strip()]
+        cb, out_b, _ = await _run_git(repo_dir, "log", "--no-merges", "--pretty=%b", "-n", "4", f"{before_sha}..{after_sha}")
+        if cb == 0 and out_b:
+            bodies = [out_b]
         c2, out_f, _ = await _run_git(repo_dir, "diff", "--name-only", before_sha, after_sha)
         if c2 == 0 and out_f:
             files = [ln.strip() for ln in out_f.splitlines() if ln.strip()]
@@ -337,12 +471,23 @@ async def build_git_range_summary(base_dir: Path, before_sha: str = "", after_sh
         c_last, out_last, _ = await _run_git(repo_dir, "log", "-1", "--pretty=%s")
         if c_last == 0 and out_last:
             subjects = [out_last.strip()]
+    if not bodies:
+        c_lb, out_lb, _ = await _run_git(repo_dir, "log", "-1", "--pretty=%b")
+        if c_lb == 0 and out_lb:
+            bodies = [out_lb.strip()]
     if not files:
         c_df, out_df, _ = await _run_git(repo_dir, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD")
         if c_df == 0 and out_df:
             files = [ln.strip() for ln in out_df.splitlines() if ln.strip()]
 
-    return summarize_update_changes(commit_subjects=subjects, changed_files=files)
+    diff_added = await _collect_git_diff_added(repo_dir, before_sha, after_sha)
+    return summarize_update_changes(
+        commit_subjects=subjects,
+        changed_files=files,
+        commit_bodies=bodies,
+        diff_added_text=diff_added,
+        commit_sha=after_sha if after_sha != "HEAD" else "",
+    )
 
 
 async def pull_from_github_detailed(
@@ -423,20 +568,29 @@ async def pull_from_github_detailed(
             if not git_fail_reason:
                 _, commit_msg, _ = await _run_git(resolved_repo, "log", "-1", "--pretty=%h %s")
                 _, commit_subj, _ = await _run_git(resolved_repo, "log", "-1", "--pretty=%s")
+                _, commit_body, _ = await _run_git(resolved_repo, "log", "-1", "--pretty=%b")
 
                 commit_subjects: list[str] = []
+                commit_bodies: list[str] = []
                 git_changed_files: list[str] = []
                 if before_sha and after_sha and before_sha != after_sha:
                     c_log, out_log, _ = await _run_git(
-                        resolved_repo, "log", "--no-merges", "--pretty=%s", "-n", "6", f"{before_sha}..{after_sha}"
+                        resolved_repo, "log", "--no-merges", "--pretty=%s", "-n", "8", f"{before_sha}..{after_sha}"
                     )
                     if c_log == 0 and out_log:
                         commit_subjects = [ln.strip() for ln in out_log.splitlines() if ln.strip()]
+                    c_bod, out_bod, _ = await _run_git(
+                        resolved_repo, "log", "--no-merges", "--pretty=%b", "-n", "4", f"{before_sha}..{after_sha}"
+                    )
+                    if c_bod == 0 and out_bod:
+                        commit_bodies = [out_bod]
                     c_diff, out_diff, _ = await _run_git(resolved_repo, "diff", "--name-only", before_sha, after_sha)
                     if c_diff == 0 and out_diff:
                         git_changed_files = [ln.strip() for ln in out_diff.splitlines() if ln.strip()]
                 if not commit_subjects and commit_subj:
                     commit_subjects = [commit_subj.strip()]
+                if not commit_bodies and commit_body:
+                    commit_bodies = [commit_body.strip()]
 
                 src_root = _find_bot_source_root(resolved_repo, target_app)
                 copied_count, synced_files = _sync_source_tree_with_files(src_root, target_app)
@@ -445,10 +599,14 @@ async def pull_from_github_detailed(
                 changed = bool((after_sha and after_sha != before_sha) or copied_count > 0)
                 if changed:
                     await _sync_requirements(target_app)
+                    diff_added = await _collect_git_diff_added(resolved_repo, before_sha, after_sha)
                     summary = summarize_update_changes(
                         commit_subjects=commit_subjects,
                         changed_files=[*git_changed_files, *synced_files],
                         custom_note=custom_note,
+                        commit_bodies=commit_bodies,
+                        diff_added_text=diff_added,
+                        commit_sha=after_sha or "",
                     )
                     extra = f" ({copied_count} archivos sincronizados)" if copied_count > 0 else ""
                     return True, f"Actualizado en `{used_branch}` a `{commit_msg}`{extra}.", True, summary

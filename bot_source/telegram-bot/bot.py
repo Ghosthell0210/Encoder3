@@ -74,6 +74,7 @@ from hydrogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefa
 
 from config import BotConfig
 from core import net_guard
+from core.archive_tools import cleanup_expired_workspace_files
 from core.console_commands import console_command_loop
 from core.database import Database
 from core.ffmpeg_bootstrap import (
@@ -200,6 +201,7 @@ def _clean_startup_temps(config: BotConfig) -> None:
     config.work_dir.mkdir(parents=True, exist_ok=True)
     config.links_dir.mkdir(parents=True, exist_ok=True)
     config.workspace_dir.mkdir(parents=True, exist_ok=True)
+    cleanup_expired_workspace_files(config.workspace_dir, config.data_dir)
 
 
 async def _bootstrap_heavy_packages(config: BotConfig) -> None:

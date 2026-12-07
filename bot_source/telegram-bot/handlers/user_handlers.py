@@ -10,6 +10,7 @@ import secrets
 import shutil
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
@@ -23,6 +24,7 @@ from core.archive_tools import (
     extract_archive,
     is_archive_file,
     list_workspace_dir,
+    remove_workspace_ttl,
     resolve_workspace_path,
 )
 try:
@@ -148,6 +150,7 @@ def register_user_handlers(
     pending_folders: dict[str, dict[str, Any]] = {}
     pending_series: dict[str, dict[str, Any]] = {}
     pending_searches: dict[str, dict[str, Any]] = {}
+    pending_catalogs: dict[str, dict[str, Any]] = {}
     pending_unified_searches: dict[str, dict[str, Any]] = {}
     awaiting_search_users: set[int] = set()
     pending_anime_searches: dict[str, dict[str, Any]] = {}
@@ -256,21 +259,146 @@ def register_user_handlers(
         uid = message.from_user.id if message.from_user else 0
         await message.reply_text(f"🆔 Tu ID de Telegram es: `{uid}`\n💬 Chat ID: `{message.chat.id}`")
 
-    @app.on_message(filters.command(["estrenos", "novedades"]) & filters.private)
+    def _format_catalog_caption(ctx: dict[str, Any], per_page: int = 6) -> str:
+        route_type = str(ctx.get("route_type") or "estrenos")
+        period = str(ctx.get("period") or "week")
+        items = list(ctx.get("items") or [])
+        page = int(ctx.get("page") or 0)
+        cat_labels = {
+            "estrenos": "Estrenos Recientes",
+            "all": "Estrenos Recientes",
+            "movies": "Películas",
+            "tvshows": "Series",
+            "animes": "Animes",
+            "ranking": "Ranking y Tendencias",
+        }
+        period_labels = {"today": "Hoy", "week": "Semana", "month": "Mes"}
+        if route_type == "ranking":
+            header = f"🏆 **Ranking CompucaliTV ({period_labels.get(period, 'Semana')})**"
+        else:
+            header = f"🔥 **CompucaliTV · {cat_labels.get(route_type, 'Estrenos')}**"
+        total = len(items)
+        total_pages = max(1, (total + per_page - 1) // per_page)
+        safe_pg = max(0, min(page, total_pages - 1))
+        start = safe_pg * per_page
+        slice_items = items[start : start + per_page]
+        lines = [header, f"`{DIVIDER}`"]
+        if not slice_items:
+            lines.append("⚠️ No se encontraron títulos disponibles en esta categoría.")
+        else:
+            icon_map = {"movies": "🎬", "tvshows": "📺", "animes": "🌸"}
+            for idx, it in enumerate(slice_items, start=start + 1):
+                icon = icon_map.get(str(getattr(it, "post_type", "movies") or "movies"), "🎬")
+                yr = f" ({it.year})" if getattr(it, "year", "") else ""
+                rt = f" ⭐{it.rating}" if getattr(it, "rating", "") and str(it.rating) != "0" else ""
+                lines.append(f"`{idx}.` {icon} `{safe_code(getattr(it, 'title', 'Título'), 46)}`{yr}{rt}")
+            lines.append("\n👇 **Elige un título para ver su ficha completa, idioma y descarga:**")
+        return "\n".join(lines)
+
+    async def _present_compucali_catalog(
+        target_msg: Message,
+        user_id: int,
+        user_label: str,
+        chat_id: int,
+        route_type: str = "estrenos",
+        period: str = "week",
+        wait_msg: Message | None = None,
+    ) -> None:
+        if fetch_compucalitv_estrenos is None or fetch_compucalitv_ranking is None:
+            await safe_reply_text(target_msg, "⚠️ El módulo de CompucaliTV no está disponible.")
+            return
+        if len(pending_catalogs) > 80:
+            for old_k in list(pending_catalogs.keys())[:20]:
+                pending_catalogs.pop(old_k, None)
+        norm_route = "ranking" if route_type in {"ranking", "top"} else (
+            route_type if route_type in {"movies", "tvshows", "animes"} else "estrenos"
+        )
+        items: list[Any] = []
+        with contextlib.suppress(Exception):
+            if norm_route == "ranking":
+                items = await fetch_compucalitv_ranking(period=period)
+            else:
+                cat_arg = norm_route if norm_route in {"movies", "tvshows", "animes"} else "all"
+                items = await fetch_compucalitv_estrenos(category=cat_arg, page=1)
+        catalog_id = secrets.token_hex(4)
+        pending_catalogs[catalog_id] = {
+            "user_id": user_id,
+            "user_label": user_label,
+            "chat_id": chat_id,
+            "route_type": norm_route,
+            "period": period,
+            "items": items or [],
+            "page": 0,
+        }
+        caption = _format_catalog_caption(pending_catalogs[catalog_id])
+        kb = build_compucali_catalog_keyboard(
+            catalog_id,
+            items or [],
+            norm_route,
+            page=0,
+            ranking_period=period,
+        )
+        poster_url = str(getattr(items[0], "poster_url", "") or "") if items else ""
+        if wait_msg is not None:
+            if (
+                poster_url
+                and hasattr(target_msg, "reply_photo")
+                and not (getattr(wait_msg, "photo", None) or getattr(wait_msg, "caption", None))
+            ):
+                await safe_send_photo_card(target_msg, poster_url, caption, reply_markup=kb)
+                with contextlib.suppress(Exception):
+                    await wait_msg.delete()
+            else:
+                await safe_edit_panel(wait_msg, caption, reply_markup=kb)
+        else:
+            await safe_send_photo_card(target_msg, poster_url, caption, reply_markup=kb)
+
+    @app.on_message(filters.command(["estrenos", "novedades"]))
     async def cmd_estrenos(_client: Client, message: Message) -> None:
         if not await _authorized(message):
             return
-        items = await fetch_compucalitv_estrenos(category="all", page=1)
-        kb = build_compucali_catalog_keyboard(items, "movies", page=0)
-        await safe_send_photo_card(message, items[0].poster_url if items else "", f"🔥 **Estrenos recientes en CompucaliTV**\n{DIVIDER}", reply_markup=kb)
+        assert message.from_user is not None
+        parts = (message.text or "").split(maxsplit=1)
+        raw_arg = parts[1].strip().lower() if len(parts) > 1 else ""
+        route = "estrenos"
+        if raw_arg in {"pelis", "peliculas", "películas", "movies", "cine"}:
+            route = "movies"
+        elif raw_arg in {"series", "tv", "tvshows"}:
+            route = "tvshows"
+        elif raw_arg in {"animes", "anime"}:
+            route = "animes"
+        wait = await safe_reply_text(message, "🔥 **Cargando estrenos de CompucaliTV...**")
+        await _present_compucali_catalog(
+            message,
+            message.from_user.id,
+            _user_label(message),
+            message.chat.id,
+            route_type=route,
+            wait_msg=wait,
+        )
 
-    @app.on_message(filters.command(["ranking", "top"]) & filters.private)
+    @app.on_message(filters.command(["ranking", "top"]))
     async def cmd_ranking(_client: Client, message: Message) -> None:
         if not await _authorized(message):
             return
-        items = await fetch_compucalitv_ranking(period="week")
-        kb = build_compucali_catalog_keyboard(items, "ranking", page=0)
-        await safe_send_photo_card(message, items[0].poster_url if items else "", f"🏆 **Ranking y Tendencias (Semana)**\n{DIVIDER}", reply_markup=kb)
+        assert message.from_user is not None
+        parts = (message.text or "").split(maxsplit=1)
+        raw_arg = parts[1].strip().lower() if len(parts) > 1 else ""
+        period = "week"
+        if raw_arg in {"hoy", "today", "dia", "día"}:
+            period = "today"
+        elif raw_arg in {"mes", "month"}:
+            period = "month"
+        wait = await safe_reply_text(message, "🏆 **Cargando ranking de CompucaliTV...**")
+        await _present_compucali_catalog(
+            message,
+            message.from_user.id,
+            _user_label(message),
+            message.chat.id,
+            route_type="ranking",
+            period=period,
+            wait_msg=wait,
+        )
 
     @app.on_message(filters.command("stats"))
     async def cmd_stats(_client: Client, message: Message) -> None:
@@ -648,14 +776,15 @@ def register_user_handlers(
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     async def _show_ls(chat_target: Message, user_id: int, rel_path: str = "", edit: bool = False) -> None:
-        entries = list_workspace_dir(config.workspace_dir, rel_path)
+        entries = list_workspace_dir(config.workspace_dir, rel_path, data_dir=config.data_dir)
         pending_ls_state[user_id] = (rel_path, entries)
         loc = f"/{rel_path}" if rel_path else "/"
         text = (
             f"📁 **Explorador Workspace (`/ls`)**\n"
             f"`{DIVIDER}`\n"
-            f"• **Ruta actual:** `{safe_code(loc, 96)}`\n"
-            f"• **Elementos:** `{len(entries)}`"
+            f"├ **Ruta actual:** `{safe_code(loc, 96)}`\n"
+            f"├ **Elementos:** `{len(entries)}`\n"
+            f"└ **Auto-borrado:** `48h` desde el guardado (o elimina con 🗑️)"
         )
         kb = build_ls_keyboard(entries, rel_path)
         if edit:
@@ -822,6 +951,7 @@ def register_user_handlers(
             "filename": fname,
             "expected_size": fsize,
             "options": opts,
+            "save_to_server": False,
         }
         await safe_reply_text(
             message,
@@ -830,7 +960,7 @@ def register_user_handlers(
             f"├ **Archivo:** `{safe_code(fname, 48)}`\n"
             f"├ **Tamaño:** `{human_size(fsize)}`\n"
             f"└ **Config:** `{opts.summary_tag()}`",
-            reply_markup=build_compress_options_keyboard(job_id, opts),
+            reply_markup=build_compress_options_keyboard(job_id, opts, save_to_server=False),
         )
 
     @app.on_message(filters.video | filters.document | filters.animation)
@@ -892,6 +1022,7 @@ def register_user_handlers(
         cur_height = int(ctx.get("max_height") or 0)
         cur_action: ActionKind = "compress" if ctx.get("action_kind") == "compress" else "leech"
         defer_upload = bool(ctx.get("defer_upload"))
+        save_to_server = bool(ctx.get("save_to_server"))
         season_summary = ", ".join(
             f"T{s.season_number} ({len(s.episodes)})" for s in catalog.seasons[:8]
         )
@@ -903,6 +1034,7 @@ def register_user_handlers(
             if defer_upload
             else "⚡ Subir cada capítulo al instante"
         )
+        dest_line = "💾 Guardar en Servidor (/ls · 48h)" if save_to_server else "📦 Enviar a Telegram"
         year_val = str(ctx.get("year") or getattr(catalog, "year", "") or "").strip()
         rating_val = str(ctx.get("rating") or getattr(catalog, "rating", "") or "").strip()
         meta_bits: list[str] = []
@@ -911,6 +1043,13 @@ def register_user_handlers(
         if rating_val and rating_val != "0":
             meta_bits.append(f"⭐ {rating_val}")
         meta_line = f"├ **Ficha:** `{' · '.join(meta_bits)}`\n" if meta_bits else ""
+
+        genres_list = [safe_code(g, 20, "") for g in (ctx.get("genres") or []) if str(g).strip()]
+        langs_list = [safe_code(l, 20, "") for l in (ctx.get("languages") or []) if str(l).strip()]
+        servers_list = [safe_code(s, 20, "") for s in (ctx.get("servers") or []) if str(s).strip()]
+        genres_line = f"├ **Géneros:** `{', '.join(genres_list[:5])}`\n" if genres_list else ""
+        langs_line = f"├ **Idioma(s):** `{', '.join(langs_list[:5])}`\n" if langs_list else ""
+        servers_line = f"├ **Servidores:** `{', '.join(servers_list[:6])}`\n" if servers_list else ""
 
         q_notes = list(getattr(catalog, "quality_notes", None) or [])
         avail_res = list(getattr(catalog, "available_resolutions", None) or [])
@@ -925,16 +1064,24 @@ def register_user_handlers(
         else:
             weight_line = ""
 
+        ov_raw = str(ctx.get("overview") or getattr(catalog, "overview", "") or "").replace("`", "'").strip()
+        ov_line = f"├ **Sinopsis:** _{ov_raw[:150]}{'...' if len(ov_raw) > 150 else ''}_\n" if ov_raw else ""
+
         txt = (
             f"📺 **Serie Detectada**\n"
             f"`{DIVIDER}`\n"
             f"├ **Serie:** `{safe_code(catalog.series_title, 56, fallback='Serie')}`\n"
             f"{meta_line}"
+            f"{genres_line}"
+            f"{langs_line}"
+            f"{servers_line}"
             f"├ **Temporadas:** `{len(catalog.seasons)}` (`{safe_code(season_summary, 72)}`)\n"
             f"├ **Capítulos:** `{catalog.total_episodes}` · **Descarga:** `{res_lbl}`\n"
             f"{avail_line}"
             f"{weight_line}"
             f"├ **Entrega:** `{batch_line}`\n"
+            f"├ **Destino:** `{dest_line}`\n"
+            f"{ov_line}"
             f"└ **Ajusta opciones, re-escanea o elige temporada:**"
         )
         kb = build_series_seasons_keyboard(
@@ -943,6 +1090,7 @@ def register_user_handlers(
             max_height=cur_height,
             action_kind=cur_action,
             defer_upload=defer_upload,
+            save_to_server=save_to_server,
         )
         return txt, kb
 
@@ -959,6 +1107,7 @@ def register_user_handlers(
         cur_height = int(ctx.get("max_height") or 0)
         cur_action: ActionKind = "compress" if ctx.get("action_kind") == "compress" else "leech"
         defer_upload = bool(ctx.get("defer_upload"))
+        save_to_server = bool(ctx.get("save_to_server"))
         select_mode = bool(ctx.get("select_mode"))
         selected_map: dict[int, set[int]] = ctx.setdefault("selected_by_season", {})
         sel_indices = {i for i in selected_map.get(season_num, set()) if 0 <= i < len(season.episodes)}
@@ -966,6 +1115,7 @@ def register_user_handlers(
         res_lbl = format_series_res_label(cur_height)
         mode_lbl = "Comprimir" if cur_action == "compress" else "Leech (Sin recodificar)"
         batch_lbl = "Esperar lote → Subir en orden" if defer_upload else "Subir al instante"
+        dest_lbl = "Servidor (/ls · 48h)" if save_to_server else "Telegram"
         sel_summary = ""
         if sel_indices:
             tags = ", ".join(season.episodes[i].episode_label for i in sorted(sel_indices)[:12])
@@ -979,7 +1129,7 @@ def register_user_handlers(
             f"├ **Capítulos disponibles:** `{len(season.episodes)}`\n"
             f"{sel_summary}"
             f"├ **Resolución:** `{res_lbl}` · **Modo:** `{mode_lbl}`\n"
-            f"├ **Entrega:** `{batch_lbl}`\n"
+            f"├ **Entrega:** `{batch_lbl}` · **Destino:** `{dest_lbl}`\n"
             f"└ **Formato:** `{safe_code(fmt_sample, 54)}`"
         )
         kb = build_series_episodes_keyboard(
@@ -991,6 +1141,7 @@ def register_user_handlers(
             select_mode=select_mode,
             selected_indices=sel_indices,
             defer_upload=defer_upload,
+            save_to_server=save_to_server,
         )
         return txt, kb
 
@@ -1004,7 +1155,8 @@ def register_user_handlers(
         catalog: SeriesCatalog = ctx["catalog"]
         cur_height = int(ctx.get("max_height") or 0)
         cur_action: ActionKind = "compress" if ctx.get("action_kind") == "compress" else "leech"
-        defer_upload = bool(ctx.get("defer_upload")) and len(episodes) > 1
+        save_to_server = bool(ctx.get("save_to_server"))
+        defer_upload = bool(ctx.get("defer_upload")) and len(episodes) > 1 and not save_to_server
         max_h_arg = cur_height if cur_height > 0 else None
         res_tag = f" · `{cur_height}p`" if max_h_arg else ""
         mode_lbl = "Comprimir" if cur_action == "compress" else "Leech"
@@ -1053,6 +1205,7 @@ def register_user_handlers(
                     download_headers=dict(catalog.headers),
                     download_cookies=list(catalog.cookies),
                     action_kind=cur_action,
+                    save_to_server=save_to_server,
                     dedup_key=make_canonical_item_key(ep.url),
                     batch_id=batch_id,
                     batch_index=idx,
@@ -1064,8 +1217,9 @@ def register_user_handlers(
 
         first_name = episodes[0].formatted_filename("mp4")
         last_name = episodes[-1].formatted_filename("mp4")
+        dest_note = " · 💾 Servidor (/ls · 48h)" if save_to_server else ""
         if batch_id:
-            await safe_edit_text(
+            await safe_edit_panel(
                 summary_msg,
                 f"📦 **{title_label} en Lote Ordenado ({mode_lbl})**\n"
                 f"`{DIVIDER}`\n"
@@ -1074,19 +1228,21 @@ def register_user_handlers(
                 f"├ **Primero:** `{safe_code(first_name, 52)}`\n"
                 f"└ **Último:** `{safe_code(last_name, 52)}`\n\n"
                 "⏳ Descargando todos los capítulos primero; al terminar se subirán en orden.",
-                disable_web_page_preview=True,
             )
         else:
-            await safe_edit_text(
+            await safe_edit_panel(
                 summary_msg,
-                f"📥 **{title_label} Encolados ({mode_lbl})**\n"
+                f"📥 **{title_label} Encolados ({mode_lbl}{dest_note})**\n"
                 f"`{DIVIDER}`\n"
                 f"├ **Serie:** `{safe_code(catalog.series_title, 48, fallback='Serie')}`\n"
                 f"├ **Capítulos en cola:** `{len(queued_positions)}`{res_tag}\n"
                 f"├ **Desde:** `{safe_code(first_name, 52)}`\n"
                 f"└ **Hasta:** `{safe_code(last_name, 52)}`\n\n"
-                "⏳ Iré publicando el progreso conforme inicie cada capítulo.",
-                disable_web_page_preview=True,
+                + (
+                    "💾 Los capítulos se guardarán en `/ls` durante 48 horas al finalizar."
+                    if save_to_server
+                    else "⏳ Iré publicando el progreso conforme inicie cada capítulo."
+                ),
             )
         return queued_positions
 
@@ -1104,6 +1260,10 @@ def register_user_handlers(
         year: str = "",
         rating: str = "",
         source_site: str = "",
+        genres: list[str] | None = None,
+        languages: list[str] | None = None,
+        servers: list[str] | None = None,
+        anchor_msg: Message | None = None,
     ) -> None:
         s_job_id = secrets.token_hex(4)
         pending_series[s_job_id] = {
@@ -1119,19 +1279,35 @@ def register_user_handlers(
             "select_mode": False,
             "selected_by_season": {},
             "defer_upload": False,
+            "save_to_server": False,
             "poster_url": poster_url,
             "overview": overview,
             "year": year,
             "rating": rating,
             "source_site": source_site,
+            "genres": list(genres or []),
+            "languages": list(languages or []),
+            "servers": list(servers or []),
         }
         txt, kb = _series_home_payload(s_job_id, pending_series[s_job_id])
-        await safe_edit_text(
-            wait_msg,
-            txt,
-            reply_markup=kb,
-            disable_web_page_preview=True,
-        )
+        photo_anchor = anchor_msg or wait_msg
+        if poster_url and hasattr(photo_anchor, "reply_photo"):
+            photo_msg = await safe_send_photo_card(
+                photo_anchor,
+                poster_url,
+                txt,
+                reply_markup=kb,
+            )
+            pending_series[s_job_id]["panel_message"] = photo_msg
+            if photo_msg is not wait_msg:
+                with contextlib.suppress(Exception):
+                    await wait_msg.delete()
+        else:
+            await safe_edit_panel(
+                wait_msg,
+                txt,
+                reply_markup=kb,
+            )
 
     def _folder_has_videos(folder: HostFolder) -> bool:
         return any(not is_non_video_file(it.name, it.url) for it in folder.items)
@@ -1145,6 +1321,7 @@ def register_user_handlers(
         has_videos = bool(ctx.get("has_videos"))
         cur_action = "compress" if (has_videos and ctx.get("action_kind") == "compress") else "leech"
         defer_upload = bool(ctx.get("defer_upload"))
+        save_to_server = bool(ctx.get("save_to_server"))
         split_mb = int(getattr(ctx["options"], "split_parts_mb", 0) or 0)
         host_lbl = folder.host.upper()
         sel_bytes = sum(folder.items[i].size for i in selected)
@@ -1160,6 +1337,7 @@ def register_user_handlers(
         )
         mode_lbl = "Comprimir videos (otros en Leech)" if cur_action == "compress" else "Leech directo"
         batch_lbl = "Esperar lote → En orden" if defer_upload else "Subir cada archivo al instante"
+        dest_lbl = "Guardar en Servidor (/ls · 48h)" if save_to_server else "Enviar a Telegram"
         parts_line = (
             f"├ **Partes al vuelo:** `{format_parts_mode_label(split_mb)}`\n"
             if (has_videos and cur_action == "compress")
@@ -1174,7 +1352,7 @@ def register_user_handlers(
             f"{sel_line}"
             f"├ **Modo:** `{mode_lbl}`\n"
             f"{parts_line}"
-            f"├ **Entrega:** `{batch_lbl}`\n"
+            f"├ **Entrega:** `{batch_lbl}` · **Destino:** `{dest_lbl}`\n"
             f"└ **Marca archivos específicos o encola todos:**"
         )
         kb = build_host_folder_keyboard(
@@ -1186,6 +1364,7 @@ def register_user_handlers(
             split_parts_mb=split_mb,
             defer_upload=defer_upload,
             has_videos=has_videos,
+            save_to_server=save_to_server,
         )
         return txt, kb
 
@@ -1213,14 +1392,14 @@ def register_user_handlers(
             "selected": set(),
             "action_kind": "leech",
             "defer_upload": False,
+            "save_to_server": False,
             "has_videos": _folder_has_videos(folder),
         }
         txt, kb = _folder_payload(f_job_id, pending_folders[f_job_id])
-        await safe_edit_text(
+        await safe_edit_panel(
             wait_msg,
             txt,
             reply_markup=kb,
-            disable_web_page_preview=True,
         )
 
     async def _enqueue_folder_items(
@@ -1231,7 +1410,8 @@ def register_user_handlers(
         folder: HostFolder = ctx["folder"]
         has_videos = bool(ctx.get("has_videos"))
         want_compress = has_videos and ctx.get("action_kind") == "compress"
-        defer_upload = bool(ctx.get("defer_upload")) and len(items) > 1
+        save_to_server = bool(ctx.get("save_to_server"))
+        defer_upload = bool(ctx.get("defer_upload")) and len(items) > 1 and not save_to_server
         base_opts: CompressionOptions = ctx["options"]
 
         batch_id = f"b_{secrets.token_hex(4)}" if defer_upload else ""
@@ -1272,6 +1452,7 @@ def register_user_handlers(
                     source_url=item.url,
                     expected_size=max(0, int(item.size or 0)),
                     action_kind=item_action,
+                    save_to_server=save_to_server,
                     expect_video=not is_doc,
                     dedup_key=make_canonical_item_key(item.url),
                     batch_id=batch_id,
@@ -1282,6 +1463,8 @@ def register_user_handlers(
 
         total_sz = sum(max(0, int(i.size or 0)) for i in items)
         mode_lbl = "Comprimir + Leech" if want_compress else "Leech"
+        if save_to_server:
+            mode_lbl += " · 💾 /ls (48h)"
         first_nm = items[0].name if items else "archivo"
         last_nm = items[-1].name if items else "archivo"
         if batch_id:
@@ -1321,6 +1504,23 @@ def register_user_handlers(
         hint_meta: dict[str, Any] | None = None,
     ) -> None:
         meta_hint = dict(hint_meta or {})
+        catalog_route = parse_compucalitv_catalog_route(url) if is_compucalitv_url(url) else None
+        if catalog_route:
+            if wait_msg is None:
+                wait_cat = await anchor_msg.reply_text("🔥 **Cargando catálogo de CompucaliTV...**")
+            else:
+                wait_cat = wait_msg
+                await safe_edit_panel(wait_cat, "🔥 **Cargando catálogo de CompucaliTV...**")
+            await _present_compucali_catalog(
+                anchor_msg,
+                user_id,
+                user_label,
+                chat_id,
+                route_type=catalog_route,
+                wait_msg=wait_cat,
+            )
+            return
+
         likely_series = (
             (is_likely_series_url(url) or is_compucalitv_series_url(url))
             and not is_torrent_url(url)
@@ -1335,12 +1535,39 @@ def register_user_handlers(
             )
         else:
             wait = wait_msg
-            await safe_edit_text(
+            await safe_edit_panel(
                 wait,
                 "🔎 **Analizando serie, temporadas y capítulos...**"
                 if likely_series
                 else "🔎 **Analizando enlace...**",
             )
+
+        if is_compucalitv_url(url) and fetch_compucalitv_post is not None:
+            pt_ccv, _ = parse_compucalitv_url(url)
+            if pt_ccv not in {"movies", "episodes"}:
+                ccv_post = None
+                with contextlib.suppress(Exception):
+                    ccv_post = await fetch_compucalitv_post(url)
+                if ccv_post is not None:
+                    if not meta_hint.get("poster_url") and getattr(ccv_post, "poster_url", ""):
+                        meta_hint["poster_url"] = ccv_post.poster_url
+                    if not meta_hint.get("overview") and getattr(ccv_post, "overview", ""):
+                        meta_hint["overview"] = ccv_post.overview
+                    if not meta_hint.get("year") and getattr(ccv_post, "year", ""):
+                        meta_hint["year"] = ccv_post.year
+                    if not meta_hint.get("rating") and getattr(ccv_post, "rating", ""):
+                        meta_hint["rating"] = ccv_post.rating
+                    if not meta_hint.get("original_title") and getattr(ccv_post, "original_title", ""):
+                        meta_hint["original_title"] = ccv_post.original_title
+                    if not meta_hint.get("genres") and getattr(ccv_post, "genres", None):
+                        meta_hint["genres"] = list(ccv_post.genres)
+                    if not meta_hint.get("languages") and getattr(ccv_post, "languages", None):
+                        meta_hint["languages"] = list(ccv_post.languages)
+                    if not meta_hint.get("servers") and getattr(ccv_post, "servers", None):
+                        meta_hint["servers"] = list(ccv_post.servers)
+                    meta_hint.setdefault("source_site", "compucalitv")
+        else:
+            ccv_post = None
 
         if likely_series:
             with contextlib.suppress(Exception):
@@ -1362,32 +1589,26 @@ def register_user_handlers(
                             meta_hint.get("source_site")
                             or ("compucalitv" if is_compucalitv_url(url) else "")
                         ),
+                        genres=list(meta_hint.get("genres") or getattr(catalog, "genres", None) or []),
+                        languages=list(meta_hint.get("languages") or getattr(catalog, "languages", None) or []),
+                        servers=list(meta_hint.get("servers") or getattr(catalog, "servers", None) or []),
+                        anchor_msg=anchor_msg,
                     )
                     return
 
         if is_compucalitv_url(url) and fetch_compucalitv_post is not None:
             pt_ccv, _ = parse_compucalitv_url(url)
             if pt_ccv not in {"movies", "episodes"}:
-                ccv_post = None
-                with contextlib.suppress(Exception):
-                    ccv_post = await fetch_compucalitv_post(url)
                 if ccv_post is None:
-                    await safe_edit_text(
+                    with contextlib.suppress(Exception):
+                        ccv_post = await fetch_compucalitv_post(url)
+                if ccv_post is None:
+                    await safe_edit_panel(
                         wait,
                         "⚠️ **No se pudo obtener la ficha desde CompucaliTV.**\n"
                         "La entrada puede no existir o el sitio devolvió un error temporal.",
-                        disable_web_page_preview=True,
                     )
                     return
-                if not meta_hint.get("poster_url") and getattr(ccv_post, "poster_url", ""):
-                    meta_hint["poster_url"] = ccv_post.poster_url
-                if not meta_hint.get("overview") and getattr(ccv_post, "overview", ""):
-                    meta_hint["overview"] = ccv_post.overview
-                if not meta_hint.get("year") and getattr(ccv_post, "year", ""):
-                    meta_hint["year"] = ccv_post.year
-                if not meta_hint.get("rating") and getattr(ccv_post, "rating", ""):
-                    meta_hint["rating"] = ccv_post.rating
-                meta_hint.setdefault("source_site", "compucalitv")
 
                 if ccv_post.episodes:
                     with contextlib.suppress(Exception):
@@ -1406,6 +1627,10 @@ def register_user_handlers(
                                 year=str(meta_hint.get("year") or ""),
                                 rating=str(meta_hint.get("rating") or ""),
                                 source_site="compucalitv",
+                                genres=list(meta_hint.get("genres") or []),
+                                languages=list(meta_hint.get("languages") or []),
+                                servers=list(meta_hint.get("servers") or []),
+                                anchor_msg=anchor_msg,
                             )
                             return
 
@@ -1420,7 +1645,7 @@ def register_user_handlers(
                     if meta_hint.get("rating") and str(meta_hint["rating"]) != "0":
                         meta_bits.append(f"⭐ {meta_hint['rating']}")
                     meta_line = f"├ **Ficha:** `{' · '.join(meta_bits)}`\n" if meta_bits else ""
-                    await safe_edit_text(
+                    await safe_edit_panel(
                         wait,
                         f"📺 **Serie sin capítulos ni enlaces en CompucaliTV**\n"
                         f"`{DIVIDER}`\n"
@@ -1428,7 +1653,6 @@ def register_user_handlers(
                         f"{meta_line}"
                         f"├ **Estado:** `CompucaliTV aún no tiene episodios ni enlaces indexados para esta serie.`\n"
                         f"└ Prueba buscarla en **AnimeYT** (`/anime`) o inténtalo más tarde.",
-                        disable_web_page_preview=True,
                     )
                     return
 
@@ -1442,6 +1666,8 @@ def register_user_handlers(
                         meta_hint["overview"] = ayt_post.overview
                     if not meta_hint.get("year") and getattr(ayt_post, "year", ""):
                         meta_hint["year"] = ayt_post.year
+                    if not meta_hint.get("languages") and getattr(ayt_post, "audio_options", None):
+                        meta_hint["languages"] = [lbl for _, lbl in ayt_post.audio_options if lbl]
                     meta_hint.setdefault("source_site", "animeyt")
                 if (
                     ayt_post is not None
@@ -1465,6 +1691,8 @@ def register_user_handlers(
                             year=str(meta_hint.get("year") or ""),
                             rating=str(meta_hint.get("rating") or ""),
                             source_site="animeyt",
+                            languages=list(meta_hint.get("languages") or []),
+                            anchor_msg=anchor_msg,
                         )
                         return
 
@@ -1475,24 +1703,23 @@ def register_user_handlers(
                     and not ayt_post.player_sources
                     and not ayt_post.downloads
                 ):
-                    await safe_edit_text(
+                    await safe_edit_panel(
                         wait,
                         f"📺 **Serie sin capítulos ni enlaces en AnimeYT**\n"
                         f"`{DIVIDER}`\n"
                         f"├ **Título:** `{safe_code(ayt_post.title, 56, fallback='Anime')}`\n"
                         f"├ **Estado:** `AnimeYT aún no tiene episodios ni reproductores publicados para esta ficha.`\n"
                         f"└ Prueba buscarla en **CompucaliTV** (`/buscar`) o inténtalo más tarde.",
-                        disable_web_page_preview=True,
                     )
                     return
 
         try:
             probe: UrlProbeResult = await probe_url_info(url, config.bin_dir)
         except HostLinkError as exc:
-            await safe_edit_text(wait, f"⚠️ {safe_code(exc, 240)}")
+            await safe_edit_panel(wait, f"⚠️ {safe_code(exc, 240)}")
             return
         except ValueError as exc:
-            await safe_edit_text(wait, f"⚠️ Enlace inválido: `{safe_code(exc, 200)}`")
+            await safe_edit_panel(wait, f"⚠️ Enlace inválido: `{safe_code(exc, 200)}`")
             return
 
         if getattr(probe, "folder", None) is not None and probe.folder.items:
@@ -1529,7 +1756,14 @@ def register_user_handlers(
                     catalog = await extract_series_catalog(url, bin_dir=config.bin_dir)
                     if catalog and catalog.total_episodes > 1:
                         await _present_series_catalog(
-                            wait, user_id, user_label, chat_id, opts, catalog, source_url=url
+                            wait,
+                            user_id,
+                            user_label,
+                            chat_id,
+                            opts,
+                            catalog,
+                            source_url=url,
+                            anchor_msg=anchor_msg,
                         )
                         return
 
@@ -1557,6 +1791,15 @@ def register_user_handlers(
         audio_tracks = list(getattr(probe, "audio_tracks", []) or [])
         default_audio_lang = audio_tracks[0].lang_code if len(audio_tracks) > 1 else ""
         resolved_fname = probe.filename or probe.title or "video_url"
+        poster_val = str(getattr(probe, "poster_url", "") or meta_hint.get("poster_url") or "")
+        overview_val = str(getattr(probe, "overview", "") or meta_hint.get("overview") or "")
+        year_val = str(getattr(probe, "year", "") or meta_hint.get("year") or "")
+        rating_val = str(getattr(probe, "rating", "") or meta_hint.get("rating") or "")
+        orig_title_val = str(getattr(probe, "original_title", "") or meta_hint.get("original_title") or "")
+        genres_val = list(getattr(probe, "genres", None) or meta_hint.get("genres") or [])
+        langs_val = list(getattr(probe, "languages", None) or meta_hint.get("languages") or [])
+        servers_val = list(getattr(probe, "servers", None) or meta_hint.get("servers") or [])
+
         pending_urls[job_id] = {
             "user_id": user_id,
             "user_label": user_label,
@@ -1576,29 +1819,35 @@ def register_user_handlers(
             "audio_tracks": audio_tracks,
             "audio_lang": default_audio_lang,
             "options": opts,
+            "save_to_server": False,
             "dedup_key": make_canonical_item_key(url, probe.media_id, probe.extractor_key),
-            "poster_url": str(getattr(probe, "poster_url", "") or meta_hint.get("poster_url") or ""),
-            "overview": str(getattr(probe, "overview", "") or meta_hint.get("overview") or ""),
-            "year": str(getattr(probe, "year", "") or meta_hint.get("year") or ""),
-            "rating": str(meta_hint.get("rating") or ""),
+            "poster_url": poster_val,
+            "overview": overview_val,
+            "year": year_val,
+            "rating": rating_val,
+            "original_title": orig_title_val,
+            "genres": genres_val,
+            "languages": langs_val,
+            "servers": servers_val,
             "source_site": str(meta_hint.get("source_site") or probe.extractor_key or ""),
         }
 
         if is_non_video:
             size_only_txt = human_size(probe.direct_size) if probe.direct_size > 0 else "N/D"
-            await safe_edit_text(
+            await safe_edit_panel(
                 wait,
                 f"📦 **Archivo Detectado**\n"
                 f"`{DIVIDER}`\n"
                 f"├ **Archivo:** `{safe_code(resolved_fname, 64, fallback='archivo')}`\n"
                 f"├ **Peso:** `{size_only_txt}` · **Envío:** `Documento`\n"
-                f"└ **Confirma la descarga directa (Leech):**",
+                f"└ **Confirma la descarga directa (Leech) o guárdalo en `/ls`:**",
                 reply_markup=build_url_quality_keyboard(
                     job_id,
                     [],
                     is_non_video=True,
+                    save_to_server=False,
+                    show_save_option=True,
                 ),
-                disable_web_page_preview=True,
             )
             return
 
@@ -1609,24 +1858,68 @@ def register_user_handlers(
             if len(audio_tracks) > 1
             else ""
         )
-        await safe_edit_text(
-            wait,
-            f"🌐 **Enlace Detectado**\n"
-            f"`{DIVIDER}`\n"
-            f"├ **Título:** `{safe_code(probe.title, 52, fallback='video_url')}`\n"
-            f"├ **Duración:** `{dur_txt}`{size_txt}\n"
-            f"{audio_line}"
-            f"└ **Elige calidad y acción:**",
-            reply_markup=build_url_quality_keyboard(
-                job_id,
-                probe.qualities,
-                has_chapters=bool(chapters),
-                audio_tracks=audio_tracks,
-                selected_audio_lang=default_audio_lang,
-                split_parts_mb=getattr(opts, "split_parts_mb", 0),
-            ),
-            disable_web_page_preview=True,
+        kb = build_url_quality_keyboard(
+            job_id,
+            probe.qualities,
+            has_chapters=bool(chapters),
+            audio_tracks=audio_tracks,
+            selected_audio_lang=default_audio_lang,
+            split_parts_mb=getattr(opts, "split_parts_mb", 0),
+            save_to_server=False,
+            show_save_option=True,
         )
+        show_ficha = (
+            is_compucalitv_url(url)
+            or is_animeyt_url(url)
+            or bool(genres_val or langs_val or servers_val or (poster_val and overview_val))
+        )
+        if show_ficha:
+            url_l = url.lower()
+            pt_ficha = (
+                "animes"
+                if is_animeyt_url(url) or "/anime" in url_l
+                else ("episodes" if "/episodio" in url_l else ("tvshows" if "/series/" in url_l else "movies"))
+            )
+            ficha_post = SimpleNamespace(
+                title=probe.title or resolved_fname,
+                original_title=orig_title_val,
+                post_type=pt_ficha,
+                year=year_val,
+                rating=rating_val,
+                runtime_min=int(round(probe.duration / 60)) if probe.duration > 0 else 0,
+                genres=genres_val,
+                languages=langs_val,
+                servers=servers_val,
+                overview=overview_val,
+            )
+            extra_lines: list[str] = []
+            if probe.direct_size > 0:
+                extra_lines.append(f"📊 **Peso base:** `{human_size(probe.direct_size)}`")
+            if len(audio_tracks) > 1:
+                extra_lines.append(f"🔊 **Pistas:** `{', '.join(t.label for t in audio_tracks[:6])}`")
+            extra_lines.append("👇 **Elige calidad y acción:**")
+            card_text = format_compucali_ficha_caption(ficha_post, extra_lines=extra_lines)
+        else:
+            card_text = (
+                f"🌐 **Enlace Detectado**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Título:** `{safe_code(probe.title, 52, fallback='video_url')}`\n"
+                f"├ **Duración:** `{dur_txt}`{size_txt}\n"
+                f"{audio_line}"
+                f"└ **Elige calidad y acción:**"
+            )
+
+        if poster_val and hasattr(anchor_msg, "reply_photo"):
+            await safe_send_photo_card(
+                anchor_msg,
+                poster_val,
+                card_text,
+                reply_markup=kb,
+            )
+            with contextlib.suppress(Exception):
+                await wait.delete()
+        else:
+            await safe_edit_panel(wait, card_text, reply_markup=kb)
 
     def _format_search_summary(
         query_text: str,
@@ -1701,13 +1994,27 @@ def register_user_handlers(
         page: int = 0,
         per_page: int = 6,
     ) -> str:
-        filtered = items if active_source == "all" else [it for it in items if it.source_site == active_source]
+        donghua_sites = {"seriesdonghua", "donghualife", "xiansear"}
+        if active_source == "all":
+            filtered = items
+        elif active_source == "donghuas":
+            filtered = [it for it in items if it.source_site in donghua_sites]
+        else:
+            filtered = [it for it in items if it.source_site == active_source]
         total = len(filtered)
         total_pages = max(1, (total + per_page - 1) // per_page)
         safe_page = max(0, min(page, total_pages - 1))
         start = safe_page * per_page
         page_items = filtered[start : start + per_page]
-        src_lbl = {"all": "Todo (Cine y Anime)", "compucalitv": "CompucaliTV", "animeyt": "AnimeYT"}.get(active_source, "Todo")
+        src_lbl = {
+            "all": "Todo (Cine, Anime y Donghuas)",
+            "compucalitv": "CompucaliTV",
+            "animeyt": "AnimeYT",
+            "donghuas": "Donghuas (3 webs)",
+            "seriesdonghua": "SeriesDonghua",
+            "donghualife": "DonghuaLife",
+            "xiansear": "Xiansear",
+        }.get(active_source, "Todo")
         lines = [
             "🔎 **Buscador Unificado**",
             f"`{DIVIDER}`",
@@ -1732,13 +2039,13 @@ def register_user_handlers(
             return
         wait = await safe_reply_text(
             message,
-            f"🔎 **Buscando `{safe_code(clean_q, 48)}` en CompucaliTV y AnimeYT...**",
+            f"🔎 **Buscando `{safe_code(clean_q, 48)}` en CompucaliTV, AnimeYT y 3 webs de Donghua...**",
         )
-        items = await search_unified(clean_q, source="all", limit=24)
+        items = await search_unified(clean_q, source="all", limit=30)
         if not items:
             await safe_edit_text(
                 wait,
-                f"❌ No encontré resultados para `{safe_code(clean_q, 48)}` en CompucaliTV ni AnimeYT.\n"
+                f"❌ No encontré resultados para `{safe_code(clean_q, 48)}` en CompucaliTV, AnimeYT ni las webs de Donghua.\n"
                 "Prueba con una palabra clave más corta o el título original.",
             )
             return
@@ -1772,9 +2079,9 @@ def register_user_handlers(
             awaiting_search_users.add(message.from_user.id)
             await safe_reply_text(
                 message,
-                "🔎 **Buscador Unificado (CompucaliTV + AnimeYT)**\n"
+                "🔎 **Buscador Unificado (CompucaliTV + AnimeYT + 3 webs de Donghua)**\n"
                 f"`{DIVIDER}`\n"
-                "Envíame ahora el **nombre de la película, serie o anime** que quieres buscar "
+                "Envíame ahora el **nombre de la película, serie, anime o donghua** que quieres buscar "
                 "(o usa `/buscar nombre`, `/cancel` para cancelar).",
             )
             return
@@ -1870,6 +2177,7 @@ def register_user_handlers(
             [
                 "start", "help", "id", "stats", "queue", "auto", "canal", "canales", "seguir",
                 "buscar", "search", "compucali", "pelicula", "anime", "animet", "animeyt",
+                "estrenos", "novedades", "ranking", "top",
                 "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
                 "ls", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
                 "audit", "users", "adduser", "deluser", "purge", "cancelall",
@@ -2311,6 +2619,8 @@ def register_user_handlers(
                 if cur_p in PART_SIZE_CYCLE
                 else -1
             )
+        elif action == "dest":
+            ctx["save_to_server"] = not bool(ctx.get("save_to_server"))
         elif action == "save":
             await db.save_default_options(ctx["user_id"], opts.to_dict())
             await query.answer("✅ Preset guardado como predeterminado.", show_alert=True)
@@ -2322,6 +2632,7 @@ def register_user_handlers(
             akind: ActionKind = (
                 "remux_mp4" if action == "remux_mp4" else ("audio_mp3" if action == "audio_mp3" else "compress")
             )
+            save_srv = bool(ctx.get("save_to_server"))
             job = CompressionJob(
                 job_id=job_id,
                 user_id=ctx["user_id"],
@@ -2334,18 +2645,31 @@ def register_user_handlers(
                 local_input_path=ctx["local_input_path"],
                 expected_size=ctx["expected_size"],
                 action_kind=akind,
+                save_to_server=save_srv,
             )
             pos = await queue_mgr.enqueue(job)
+            dest_tag = " · 💾 /ls (48h)" if save_srv else ""
             await safe_edit_text(
                 query.message,
-                f"⏳ **Encolado (`#{pos}`)** · `{safe_code(ctx['filename'], 44)}`\n• Trabajo `{job_id}`",
+                f"⏳ **Encolado (`#{pos}`)** · `{safe_code(ctx['filename'], 44)}`{dest_tag}\n• Trabajo `{job_id}`",
             )
             await query.answer("Trabajo añadido a la cola.")
             return
 
         with contextlib.suppress(Exception):
-            await query.message.edit_reply_markup(build_compress_options_keyboard(job_id, opts))
-        await query.answer()
+            await query.message.edit_reply_markup(
+                build_compress_options_keyboard(
+                    job_id,
+                    opts,
+                    save_to_server=bool(ctx.get("save_to_server")),
+                )
+            )
+        if action == "dest":
+            await query.answer(
+                "Guardar en Servidor (/ls · 48h)" if ctx.get("save_to_server") else "Enviar resultado a Telegram"
+            )
+        else:
+            await query.answer()
 
     @app.on_callback_query(filters.regex(r"^urlq:"))
     async def cb_url_quality(_client: Client, query: CallbackQuery) -> None:
@@ -2362,7 +2686,7 @@ def register_user_handlers(
             return
         if action == "cancel":
             pending_urls.pop(job_id, None)
-            await query.message.edit_text("❌ Descarga cancelada.")
+            await safe_edit_panel(query.message, "❌ Descarga cancelada.")
             await query.answer()
             return
 
@@ -2424,8 +2748,30 @@ def register_user_handlers(
             await query.answer(f"Partes al vuelo: {parts_lbl}")
             return
 
+        if action == "dest":
+            new_dest = not bool(ctx.get("save_to_server"))
+            ctx["save_to_server"] = new_dest
+            dest_lbl = "💾 Destino: Servidor (/ls · 48h)" if new_dest else "📦 Destino: Enviar a Telegram"
+            old_kb = getattr(query.message, "reply_markup", None)
+            if old_kb and getattr(old_kb, "inline_keyboard", None):
+                new_rows = []
+                for row in old_kb.inline_keyboard:
+                    new_row = []
+                    for btn in row:
+                        cb = getattr(btn, "callback_data", "") or ""
+                        if cb == f"urlq:dest:{job_id}":
+                            new_row.append(InlineKeyboardButton(dest_lbl, callback_data=cb))
+                        else:
+                            new_row.append(btn)
+                    new_rows.append(new_row)
+                with contextlib.suppress(Exception):
+                    await query.message.edit_reply_markup(InlineKeyboardMarkup(new_rows))
+            await query.answer("Guardar en Servidor (/ls · 48h)" if new_dest else "Enviar resultado a Telegram")
+            return
+
         max_h = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() and int(parts[3]) > 0 else None
         pending_urls.pop(job_id, None)
+        save_to_server = (action == "save") or bool(ctx.get("save_to_server"))
         is_non_video = bool(
             ctx.get("is_non_video")
             or is_non_video_file(ctx.get("filename") or ctx.get("title", ""), ctx.get("url", ""))
@@ -2433,7 +2779,7 @@ def register_user_handlers(
         is_live = bool(ctx["is_live"]) and not is_non_video
         akind: ActionKind = (
             "leech"
-            if is_non_video
+            if (is_non_video or action == "save")
             else (
                 ("record_live_compress" if action == "comp" else "record_live_raw")
                 if is_live
@@ -2472,12 +2818,28 @@ def register_user_handlers(
         job_source_url = ctx["url"]
         if ctx.get("extractor_key") == "gofile" and "/d/" in str(ctx.get("page_url") or "").lower():
             job_source_url = str(ctx["page_url"])
+
+        is_photo_card = bool(getattr(query.message, "photo", None) or getattr(query.message, "caption", None))
+        clean_title_lbl = safe_code(job_filename if is_non_video else safe_title, 44, fallback="archivo")
+        audio_tag = f" · 🔊 {selected_alang}" if selected_alang else ""
+        doc_tag = " (Documento)" if is_non_video else ""
+        dest_tag = " · 💾 /ls (48h)" if save_to_server else ""
+        if is_photo_card:
+            with contextlib.suppress(Exception):
+                await query.message.edit_reply_markup(None)
+            status_target = await safe_reply_text(
+                query.message,
+                f"⏳ **Encolando...** · `{clean_title_lbl}`{dest_tag}",
+            )
+        else:
+            status_target = query.message
+
         job = CompressionJob(
             job_id=job_id,
             user_id=ctx["user_id"],
             user_label=ctx["user_label"],
             chat_id=ctx["chat_id"],
-            status_message=query.message,
+            status_message=status_target,
             filename=job_filename,
             preserve_filename=preserve_name,
             options=job_opts,
@@ -2487,6 +2849,7 @@ def register_user_handlers(
             download_cookies=ctx.get("cookies") or [],
             download_audio_lang=selected_alang,
             action_kind=akind,
+            save_to_server=save_to_server,
             try_dvr=is_live,
             dedup_key=ctx["dedup_key"],
             poster_url=str(ctx.get("poster_url") or ""),
@@ -2500,14 +2863,11 @@ def register_user_handlers(
             },
         )
         pos = await queue_mgr.enqueue(job)
-        clean_title_lbl = safe_code(job_filename if is_non_video else safe_title, 44, fallback="archivo")
-        audio_tag = f" · 🔊 {selected_alang}" if selected_alang else ""
-        doc_tag = " (Documento)" if is_non_video else ""
         await safe_edit_text(
-            query.message,
-            f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}` (`{max_h}p`{audio_tag})"
+            status_target,
+            f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}` (`{max_h}p`{audio_tag}){dest_tag}"
             if max_h
-            else f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}`{doc_tag}{audio_tag}",
+            else f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}`{doc_tag}{audio_tag}{dest_tag}",
         )
         await query.answer("Enlace añadido a la cola.")
 
@@ -2596,11 +2956,10 @@ def register_user_handlers(
 
         async def _render_series_home() -> None:
             txt, kb = _series_home_payload(job_id, ctx)
-            await safe_edit_text(
+            await safe_edit_panel(
                 query.message,
                 txt,
                 reply_markup=kb,
-                disable_web_page_preview=True,
             )
 
         async def _render_season_view(season_num: int, page: int = 0) -> bool:
@@ -2609,11 +2968,10 @@ def register_user_handlers(
                 await query.answer("Temporada no encontrada.", show_alert=True)
                 return False
             txt, kb = rendered
-            await safe_edit_text(
+            await safe_edit_panel(
                 query.message,
                 txt,
                 reply_markup=kb,
-                disable_web_page_preview=True,
             )
             return True
 
@@ -2624,7 +2982,7 @@ def register_user_handlers(
         if action == "cancel":
             pending_series.pop(job_id, None)
             awaiting_series_selection.pop(query.from_user.id, None)
-            await safe_edit_text(query.message, "❌ Selección de serie cancelada.")
+            await safe_edit_panel(query.message, "❌ Selección de serie cancelada.")
             await query.answer()
             return
 
@@ -2766,6 +3124,21 @@ def register_user_handlers(
             )
             return
 
+        if action == "dest":
+            new_dest = not bool(ctx.get("save_to_server"))
+            ctx["save_to_server"] = new_dest
+            if len(parts) > 3 and parts[3].isdigit():
+                s_num = int(parts[3])
+                pg = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+                if not await _render_season_view(s_num, pg):
+                    return
+            else:
+                await _render_series_home()
+            await query.answer(
+                "Destino: Guardar en Servidor (/ls · 48h)" if new_dest else "Destino: Enviar a Telegram"
+            )
+            return
+
         if action == "msel" and len(parts) > 3 and parts[3].isdigit():
             s_num = int(parts[3])
             pg = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
@@ -2897,6 +3270,7 @@ def register_user_handlers(
                 query.message,
                 f"⏳ **Encolando** `{safe_code(target_name, 52)}` (`{sub_id}`)...",
             )
+            save_to_server = bool(ctx.get("save_to_server"))
             pos = await queue_mgr.enqueue(
                 CompressionJob(
                     job_id=sub_id,
@@ -2912,6 +3286,7 @@ def register_user_handlers(
                     download_headers=dict(catalog.headers),
                     download_cookies=list(catalog.cookies),
                     action_kind=cur_action,
+                    save_to_server=save_to_server,
                     dedup_key=make_canonical_item_key(ep.url),
                     poster_url=str(ctx.get("poster_url") or ""),
                     media_meta={
@@ -2925,9 +3300,10 @@ def register_user_handlers(
                     },
                 )
             )
+            dest_tag = " · 💾 /ls (48h)" if save_to_server else ""
             await safe_edit_text(
                 st_msg,
-                f"📥 **Encolado (`#{pos}`)** · `{safe_code(target_name, 52)}` ({mode_lbl}{res_tag})",
+                f"📥 **Encolado (`#{pos}`)** · `{safe_code(target_name, 52)}` ({mode_lbl}{res_tag}{dest_tag})",
             )
             await query.answer(f"Cap {ep.episode_label} añadido ({mode_lbl}).")
             return
@@ -2942,13 +3318,25 @@ def register_user_handlers(
             sub_id = secrets.token_hex(4)
             target_name = cur_ep.formatted_filename("mp4")
             akind: ActionKind = "compress" if action == "cur_comp" else "leech"
+            save_to_server = bool(ctx.get("save_to_server"))
+            is_photo_card = bool(getattr(query.message, "photo", None) or getattr(query.message, "caption", None))
+            dest_tag = " · 💾 /ls (48h)" if save_to_server else ""
+            if is_photo_card:
+                with contextlib.suppress(Exception):
+                    await query.message.edit_reply_markup(None)
+                status_target = await safe_reply_text(
+                    query.message,
+                    f"⏳ **Encolando...** · `{safe_code(target_name, 52)}`{dest_tag}",
+                )
+            else:
+                status_target = query.message
             pos = await queue_mgr.enqueue(
                 CompressionJob(
                     job_id=sub_id,
                     user_id=ctx["user_id"],
                     user_label=ctx["user_label"],
                     chat_id=ctx["chat_id"],
-                    status_message=query.message,
+                    status_message=status_target,
                     filename=target_name,
                     preserve_filename=True,
                     options=ctx["options"],
@@ -2957,6 +3345,7 @@ def register_user_handlers(
                     download_headers=dict(catalog.headers),
                     download_cookies=list(catalog.cookies),
                     action_kind=akind,
+                    save_to_server=save_to_server,
                     dedup_key=make_canonical_item_key(cur_ep.url),
                     poster_url=str(ctx.get("poster_url") or ""),
                     media_meta={
@@ -2972,8 +3361,8 @@ def register_user_handlers(
             )
             mode_lbl = "Comprimir" if akind == "compress" else "Leech"
             await safe_edit_text(
-                query.message,
-                f"⏳ **Encolado (`#{pos}`)** · `{safe_code(target_name, 52)}` ({mode_lbl}{res_tag})",
+                status_target,
+                f"⏳ **Encolado (`#{pos}`)** · `{safe_code(target_name, 52)}` ({mode_lbl}{res_tag}{dest_tag})",
             )
             await query.answer("Capítulo añadido a la cola.")
 
@@ -3024,7 +3413,10 @@ def register_user_handlers(
             await query.answer()
             return
 
-        rel_path, entries = pending_ls_state.get(uid, ("", list_workspace_dir(config.workspace_dir, "")))
+        rel_path, entries = pending_ls_state.get(
+            uid,
+            ("", list_workspace_dir(config.workspace_dir, "", data_dir=config.data_dir)),
+        )
         idx = int(arg) if arg.isdigit() else -1
         if idx < 0 or idx >= len(entries):
             await query.answer("Elemento desactualizado; refrescando /ls...", show_alert=False)
@@ -3039,6 +3431,7 @@ def register_user_handlers(
                 shutil.rmtree(target, ignore_errors=True)
             else:
                 target.unlink(missing_ok=True)
+            remove_workspace_ttl(config.data_dir, entry.rel_path)
             await _show_ls(query.message, uid, rel_path=rel_path, edit=True)
             await query.answer("Eliminado.")
         elif act == "extract":
@@ -3180,6 +3573,16 @@ def register_user_handlers(
             await query.answer(f"Partes al vuelo: {format_parts_mode_label(f_opts.split_parts_mb)}")
             return
 
+        if action == "dest":
+            ctx["save_to_server"] = not bool(ctx.get("save_to_server"))
+            await _render_folder()
+            await query.answer(
+                "Destino: Guardar en Servidor (/ls · 48h)"
+                if ctx["save_to_server"]
+                else "Destino: Enviar a Telegram"
+            )
+            return
+
         if action == "selgo":
             sel_indices = sorted(i for i in ctx.get("selected", set()) if 0 <= i < len(folder.items))
             if not sel_indices:
@@ -3212,36 +3615,111 @@ def register_user_handlers(
             ok = queue_mgr.stop_dvr_job(job_id)
             await query.answer("Deteniendo grabación DVR y procesando..." if ok else "DVR no activo.")
 
-    @app.on_callback_query(filters.regex(r"^est:"))
-    async def cb_estrenos(_client: Client, query: CallbackQuery) -> None:
-        if not await _authorized(query):
-            return
+    async def _handle_catalog_callback(query: CallbackQuery) -> None:
         parts = (query.data or "").split(":")
-        if len(parts) < 2 or parts[1] == "cancel":
+        if len(parts) < 3:
+            await query.answer()
+            return
+        prefix, action, cat_id = parts[0], parts[1], parts[2]
+        if action == "cancel":
+            pending_catalogs.pop(cat_id, None)
             with contextlib.suppress(Exception):
                 await query.message.delete()
             await query.answer("Cerrado.")
             return
-        if parts[1] == "noop":
+        ctx = pending_catalogs.get(cat_id)
+        if not ctx:
+            await query.answer("Catálogo expirado. Usa /estrenos o /ranking de nuevo.", show_alert=True)
+            return
+        if action == "noop":
             await query.answer()
             return
-        cat = parts[1]
-        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-        items = await fetch_compucalitv_estrenos(category=cat, page=page + 1)
-        kb = build_compucali_catalog_keyboard(items, cat, page=page)
-        await safe_edit_panel(query.message, f"🔥 **Estrenos ({cat.upper()})**\n{DIVIDER}", reply_markup=kb)
-        await query.answer()
+        if prefix == "est" and action == "cat" and len(parts) > 3:
+            cat = parts[3]
+            await query.answer(f"Cargando {cat}...")
+            items = await fetch_compucalitv_estrenos(category=cat, page=1) if fetch_compucalitv_estrenos else []
+            ctx["route_type"] = cat
+            ctx["items"] = items
+            ctx["page"] = 0
+            kb = build_compucali_catalog_keyboard(
+                cat_id,
+                items,
+                cat,
+                page=0,
+                ranking_period=str(ctx.get("period") or "week"),
+            )
+            await safe_edit_panel(query.message, _format_catalog_caption(ctx), reply_markup=kb)
+            return
+        if prefix == "rnk" and action == "per" and len(parts) > 3:
+            period = parts[3]
+            await query.answer(f"Cargando ranking ({period})...")
+            items = await fetch_compucalitv_ranking(period=period) if fetch_compucalitv_ranking else []
+            ctx["route_type"] = "ranking"
+            ctx["period"] = period
+            ctx["items"] = items
+            ctx["page"] = 0
+            kb = build_compucali_catalog_keyboard(
+                cat_id,
+                items,
+                "ranking",
+                page=0,
+                ranking_period=period,
+            )
+            await safe_edit_panel(query.message, _format_catalog_caption(ctx), reply_markup=kb)
+            return
+        if prefix == "est" and action == "pg" and len(parts) > 3 and parts[3].isdigit():
+            page = int(parts[3])
+            ctx["page"] = page
+            items = list(ctx.get("items") or [])
+            kb = build_compucali_catalog_keyboard(
+                cat_id,
+                items,
+                str(ctx.get("route_type") or "estrenos"),
+                page=page,
+                ranking_period=str(ctx.get("period") or "week"),
+            )
+            await safe_edit_panel(query.message, _format_catalog_caption(ctx), reply_markup=kb)
+            await query.answer()
+            return
+        if prefix == "est" and action == "pick" and len(parts) > 3 and parts[3].isdigit():
+            abs_idx = int(parts[3])
+            items = list(ctx.get("items") or [])
+            if abs_idx < 0 or abs_idx >= len(items):
+                await query.answer("Título no encontrado.", show_alert=True)
+                return
+            chosen = items[abs_idx]
+            pending_catalogs.pop(cat_id, None)
+            await query.answer(f"Abriendo {str(getattr(chosen, 'title', ''))[:32]}...")
+            opts = await _load_user_opts(ctx["user_id"])
+            await _analyze_and_present_url(
+                query.message,
+                chosen.url,
+                ctx["user_id"],
+                ctx["user_label"],
+                ctx["chat_id"],
+                opts,
+                wait_msg=query.message,
+                hint_meta={
+                    "poster_url": getattr(chosen, "poster_url", ""),
+                    "overview": getattr(chosen, "overview", ""),
+                    "year": getattr(chosen, "year", ""),
+                    "rating": getattr(chosen, "rating", ""),
+                    "genres": list(getattr(chosen, "genres", None) or []),
+                    "source_site": "compucalitv",
+                },
+            )
+            return
+
+    @app.on_callback_query(filters.regex(r"^est:"))
+    async def cb_estrenos(_client: Client, query: CallbackQuery) -> None:
+        if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
+            return
+        await _handle_catalog_callback(query)
 
     @app.on_callback_query(filters.regex(r"^rnk:"))
     async def cb_ranking(_client: Client, query: CallbackQuery) -> None:
         if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
             return
-        parts = (query.data or "").split(":")
-        if len(parts) < 2:
-            return
-        period = parts[1]
-        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-        items = await fetch_compucalitv_ranking(period=period)
-        kb = build_compucali_catalog_keyboard(items, "ranking", page=page)
-        await safe_edit_panel(query.message, f"🏆 **Ranking Top ({period.upper()})**\n{DIVIDER}", reply_markup=kb)
-        await query.answer()
+        await _handle_catalog_callback(query)

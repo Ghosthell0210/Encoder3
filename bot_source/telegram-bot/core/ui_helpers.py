@@ -333,7 +333,11 @@ def format_parts_mode_label(split_parts_mb: int, *, short: bool = False) -> str:
     return "OFF" if short else "OFF (Solo falta disco)"
 
 
-def build_compress_options_keyboard(job_id: str, opts: CompressionOptions) -> InlineKeyboardMarkup:
+def build_compress_options_keyboard(
+    job_id: str,
+    opts: CompressionOptions,
+    save_to_server: bool = False,
+) -> InlineKeyboardMarkup:
     codec_lbl = {"x265": "H.265", "x264": "H.264", "av1": "AV1 10-bit"}.get(opts.codec, opts.codec)
     res_lbl = "Original" if opts.resolution == "original" else f"{opts.resolution}p"
     rate_lbl = f"{opts.target_mb} MB (2-Pass)" if opts.target_mb > 0 else f"CRF {opts.crf}"
@@ -347,6 +351,7 @@ def build_compress_options_keyboard(job_id: str, opts: CompressionOptions) -> In
     fps_lbl = "Orig FPS" if opts.fps_limit == 0 else f"{opts.fps_limit} FPS"
     send_lbl = "📄 Documento" if opts.send_as_document else "🎬 Video"
     parts_lbl = format_parts_mode_label(getattr(opts, "split_parts_mb", 0))
+    dest_lbl = "💾 Servidor (/ls · 48h)" if save_to_server else "📦 Enviar a Telegram"
 
     return InlineKeyboardMarkup(
         [
@@ -402,6 +407,9 @@ def build_compress_options_keyboard(job_id: str, opts: CompressionOptions) -> In
                 InlineKeyboardButton(f"🧩 Partes al vuelo: {parts_lbl}", callback_data=f"opt:parts:{job_id}"),
             ],
             [
+                InlineKeyboardButton(f"Destino: {dest_lbl}", callback_data=f"opt:dest:{job_id}"),
+            ],
+            [
                 InlineKeyboardButton("⚡ Solo Remux MP4", callback_data=f"opt:remux_mp4:{job_id}"),
                 InlineKeyboardButton("🎵 Extraer Audio", callback_data=f"opt:audio_mp3:{job_id}"),
             ],
@@ -421,10 +429,14 @@ def build_url_quality_keyboard(
     selected_audio_lang: str = "",
     is_non_video: bool = False,
     split_parts_mb: int = 0,
+    save_to_server: bool = False,
+    show_save_option: bool = False,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if is_non_video:
         rows.append([InlineKeyboardButton("📥 Descargar (Leech · Documento)", callback_data=f"urlq:raw:{job_id}:0")])
+        if show_save_option:
+            rows.append([InlineKeyboardButton("💾 Guardar en Servidor (/ls · 48h)", callback_data=f"urlq:save:{job_id}:0")])
         rows.append([InlineKeyboardButton("❌ Cancelar", callback_data=f"urlq:cancel:{job_id}")])
         return InlineKeyboardMarkup(rows)
 
@@ -475,6 +487,9 @@ def build_url_quality_keyboard(
             )
         ]
     )
+    if show_save_option:
+        dest_lbl = "💾 Destino: Servidor (/ls · 48h)" if save_to_server else "📦 Destino: Enviar a Telegram"
+        rows.append([InlineKeyboardButton(dest_lbl, callback_data=f"urlq:dest:{job_id}")])
     if has_chapters:
         rows.append([InlineKeyboardButton("📚 Ver Capítulos Detectados", callback_data=f"chap:list:{job_id}")])
     rows.append([InlineKeyboardButton("❌ Cancelar", callback_data=f"urlq:cancel:{job_id}")])
@@ -527,11 +542,13 @@ def build_series_seasons_keyboard(
     *,
     defer_upload: bool = False,
     can_watch: bool = True,
+    save_to_server: bool = False,
 ) -> InlineKeyboardMarkup:
     res_lbl = format_series_res_label(max_height, short=False)
     res_short = format_series_res_label(max_height, short=True)
     mode_lbl = "🎬 Comprimir" if action_kind == "compress" else "⚡ Leech"
     batch_lbl = "📦 Esperar lote → En orden" if defer_upload else "⚡ Subir al instante"
+    dest_lbl = "💾 Servidor (48h)" if save_to_server else "📦 Telegram"
     rows: list[list[InlineKeyboardButton]] = []
     if catalog.current_episode is not None:
         cur = catalog.current_episode
@@ -558,6 +575,7 @@ def build_series_seasons_keyboard(
     rows.append(
         [
             InlineKeyboardButton(f"📦 Entrega: {batch_lbl}", callback_data=f"ser:batch:{job_id}"),
+            InlineKeyboardButton(f"Destino: {dest_lbl}", callback_data=f"ser:dest:{job_id}"),
         ]
     )
 
@@ -603,6 +621,7 @@ def build_series_episodes_keyboard(
     select_mode: bool = False,
     selected_indices: set[int] | None = None,
     defer_upload: bool = False,
+    save_to_server: bool = False,
 ) -> InlineKeyboardMarkup:
     eps = season.episodes
     total = len(eps)
@@ -619,6 +638,7 @@ def build_series_episodes_keyboard(
     act_word = "Comprimir" if is_comp else "Leech"
     sel_verb = "Comprimir" if is_comp else "Descargar"
     batch_lbl = "📦 Esperar lote → En orden" if defer_upload else "⚡ Subir al instante"
+    dest_lbl = "💾 Servidor (48h)" if save_to_server else "📦 Telegram"
 
     sel_set = {i for i in (selected_indices or set()) if 0 <= i < total}
     sel_count = len(sel_set)
@@ -640,6 +660,10 @@ def build_series_episodes_keyboard(
             InlineKeyboardButton(
                 f"📦 Entrega: {batch_lbl}",
                 callback_data=f"ser:batch:{job_id}:{season.season_number}:{page}",
+            ),
+            InlineKeyboardButton(
+                f"Destino: {dest_lbl}",
+                callback_data=f"ser:dest:{job_id}:{season.season_number}:{page}",
             ),
         ],
         [
@@ -815,6 +839,8 @@ def build_ls_keyboard(entries: list[WorkspaceEntry], rel_path: str) -> InlineKey
         rows.append([InlineKeyboardButton("⬆️ Subir nivel", callback_data=f"ls:open:{parent}")])
 
     for idx, entry in enumerate(entries[:18]):
+        rem_sec = int(getattr(entry, "ttl_remaining_sec", 0) or 0)
+        ttl_tag = f"·⏳{max(1, (rem_sec + 3599) // 3600)}h" if rem_sec > 0 else ""
         if entry.is_dir:
             rows.append(
                 [
@@ -825,7 +851,7 @@ def build_ls_keyboard(entries: list[WorkspaceEntry], rel_path: str) -> InlineKey
             rows.append(
                 [
                     InlineKeyboardButton(
-                        f"🗜️ {entry.name[:24]} ({human_size(entry.size)})",
+                        f"🗜️ {entry.name[:22]} ({human_size(entry.size)}{ttl_tag})",
                         callback_data=f"ls:extract:{idx}",
                     ),
                     InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"),
@@ -835,11 +861,11 @@ def build_ls_keyboard(entries: list[WorkspaceEntry], rel_path: str) -> InlineKey
             rows.append(
                 [
                     InlineKeyboardButton(
-                        f"🎬 Comprimir {entry.name[:18]}",
+                        f"🎬 Comprimir {entry.name[:16]}",
                         callback_data=f"ls:comp:{idx}",
                     ),
                     InlineKeyboardButton(
-                        f"📤 Enviar ({human_size(entry.size)})",
+                        f"📤 Enviar ({human_size(entry.size)}{ttl_tag})",
                         callback_data=f"ls:send:{idx}",
                     ),
                     InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"),
@@ -849,7 +875,7 @@ def build_ls_keyboard(entries: list[WorkspaceEntry], rel_path: str) -> InlineKey
             rows.append(
                 [
                     InlineKeyboardButton(
-                        f"📄 Enviar {entry.name[:22]} ({human_size(entry.size)})",
+                        f"📄 Enviar {entry.name[:20]} ({human_size(entry.size)}{ttl_tag})",
                         callback_data=f"ls:send:{idx}",
                     ),
                     InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"),
@@ -964,12 +990,14 @@ def build_unified_search_keyboard(
     page: int = 0,
     per_page: int = 6,
 ) -> InlineKeyboardMarkup:
-    """Construye teclado interactivo para el buscador unificado CompucaliTV + AnimeYT."""
-    filtered = (
-        items
-        if active_source == "all"
-        else [it for it in items if it.source_site == active_source]
-    )
+    """Construye teclado interactivo para el buscador unificado multi-sitio."""
+    donghua_sites = {"seriesdonghua", "donghualife", "xiansear"}
+    if active_source == "all":
+        filtered = items
+    elif active_source == "donghuas":
+        filtered = [it for it in items if it.source_site in donghua_sites]
+    else:
+        filtered = [it for it in items if it.source_site == active_source]
     total = len(filtered)
     total_pages = max(1, (total + per_page - 1) // per_page)
     page = max(0, min(page, total_pages - 1))
@@ -979,13 +1007,35 @@ def build_unified_search_keyboard(
     def _src_lbl(code: str, lbl: str) -> str:
         return f"✅ {lbl}" if active_source == code else lbl
 
+    donghua_active = active_source == "donghuas" or active_source in donghua_sites
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(_src_lbl("all", "Todo"), callback_data=f"uni:flt:{search_id}:all"),
-            InlineKeyboardButton(_src_lbl("compucalitv", "CompucaliTV"), callback_data=f"uni:flt:{search_id}:compucalitv"),
+            InlineKeyboardButton(_src_lbl("compucalitv", "Compucali"), callback_data=f"uni:flt:{search_id}:compucalitv"),
             InlineKeyboardButton(_src_lbl("animeyt", "AnimeYT"), callback_data=f"uni:flt:{search_id}:animeyt"),
+            InlineKeyboardButton(
+                f"{'✅ ' if donghua_active else ''}🐉 Donghuas",
+                callback_data=f"uni:flt:{search_id}:donghuas",
+            ),
         ]
     ]
+    if donghua_active:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    _src_lbl("seriesdonghua", "SeriesDH"),
+                    callback_data=f"uni:flt:{search_id}:seriesdonghua",
+                ),
+                InlineKeyboardButton(
+                    _src_lbl("donghualife", "DonghuaLife"),
+                    callback_data=f"uni:flt:{search_id}:donghualife",
+                ),
+                InlineKeyboardButton(
+                    _src_lbl("xiansear", "Xiansear"),
+                    callback_data=f"uni:flt:{search_id}:xiansear",
+                ),
+            ]
+        )
 
     for item in slice_items:
         lbl = f"{item.site_badge} {item.title}"
@@ -1024,6 +1074,7 @@ def build_host_folder_keyboard(
     split_parts_mb: int = 0,
     defer_upload: bool = False,
     has_videos: bool = False,
+    save_to_server: bool = False,
 ) -> InlineKeyboardMarkup:
     """Teclado paginado con selección múltiple para carpetas de Mega y GoFile."""
     items = folder.items
@@ -1039,6 +1090,7 @@ def build_host_folder_keyboard(
     is_comp = has_videos and action_kind == "compress"
     mode_lbl = "🎬 Comprimir" if is_comp else "⚡ Leech"
     batch_lbl = "📦 Esperar lote" if defer_upload else "⚡ Al instante"
+    dest_lbl = "💾 Servidor (48h)" if save_to_server else "📦 Telegram"
 
     rows: list[list[InlineKeyboardButton]] = []
     if has_videos:
@@ -1048,17 +1100,16 @@ def build_host_folder_keyboard(
                 InlineKeyboardButton(f"Entrega: {batch_lbl}", callback_data=f"fld:batch:{job_id}"),
             ]
         )
+        ctrl_row = [InlineKeyboardButton(f"Destino: {dest_lbl}", callback_data=f"fld:dest:{job_id}")]
         if is_comp:
             parts_lbl = format_parts_mode_label(split_parts_mb)
-            rows.append(
-                [
-                    InlineKeyboardButton(f"🧩 Partes al vuelo: {parts_lbl}", callback_data=f"fld:parts:{job_id}"),
-                ]
-            )
+            ctrl_row.insert(0, InlineKeyboardButton(f"🧩 Partes: {parts_lbl}", callback_data=f"fld:parts:{job_id}"))
+        rows.append(ctrl_row)
     else:
         rows.append(
             [
                 InlineKeyboardButton(f"Entrega: {batch_lbl}", callback_data=f"fld:batch:{job_id}"),
+                InlineKeyboardButton(f"Destino: {dest_lbl}", callback_data=f"fld:dest:{job_id}"),
             ]
         )
 
@@ -1123,23 +1174,31 @@ def build_host_folder_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
-def format_compucali_ficha_caption(post: Any) -> str:
+def format_compucali_ficha_caption(post: Any, extra_lines: list[str] | None = None) -> str:
     """Construye la ficha completa con foto, título, original, idioma, géneros y servidores."""
-    title = str(getattr(post, "title", "") or "Película / Serie")
-    orig = str(getattr(post, "original_title", "") or "")
-    ptype = str(getattr(post, "post_type", "movies"))
-    type_badge = "🎬 Película" if ptype == "movies" else ("📺 Serie" if ptype == "tvshows" else "🍥 Anime")
-    year = str(getattr(post, "year", "") or "")
-    rating = str(getattr(post, "rating", "") or "")
-    runtime = int(getattr(post, "runtime_min", 0) or 0)
-    genres = getattr(post, "genres", []) or []
-    langs = getattr(post, "languages", []) or []
-    servers = getattr(post, "servers", []) or []
-    overview = str(getattr(post, "overview", "") or "").strip()
+    title = safe_code(getattr(post, "title", "") or "Película / Serie", 90, "Película / Serie")
+    orig_raw = str(getattr(post, "original_title", "") or "").strip()
+    orig = safe_code(orig_raw, 80, "") if orig_raw else ""
+    ptype = str(getattr(post, "post_type", "movies") or "movies")
+    if ptype == "tvshows":
+        type_badge = "📺 Serie"
+    elif ptype == "animes":
+        type_badge = "🌸 Anime"
+    else:
+        type_badge = "🎬 Película"
+    year = safe_code(getattr(post, "year", "") or "", 12, "") if getattr(post, "year", "") else ""
+    rating = safe_code(getattr(post, "rating", "") or "", 12, "") if getattr(post, "rating", "") else ""
+    runtime = int(getattr(post, "runtime_min", 0) or getattr(post, "duration", 0) or 0)
+    if runtime > 300 and getattr(post, "duration", 0) and not getattr(post, "runtime_min", 0):
+        runtime = int(round(runtime / 60))
+    genres = [safe_code(g, 24, "") for g in (getattr(post, "genres", []) or []) if str(g).strip()]
+    langs = [safe_code(l, 24, "") for l in (getattr(post, "languages", []) or []) if str(l).strip()]
+    servers = [safe_code(s, 24, "") for s in (getattr(post, "servers", []) or []) if str(s).strip()]
+    overview = str(getattr(post, "overview", "") or "").replace("`", "'").strip()
 
     lines = [f"🎥 **{title}**" + (f" (`{year}`)" if year else "")]
     if orig and orig.lower() != title.lower():
-        lines.append(f"🏷 *Título original:* `{orig}`")
+        lines.append(f"🏷 **Título original:** `{orig}`")
 
     meta_parts = [type_badge]
     if rating:
@@ -1149,14 +1208,19 @@ def format_compucali_ficha_caption(post: Any) -> str:
     lines.append(" · ".join(meta_parts))
 
     if genres:
-        lines.append(f"🎭 **Géneros:** `{', '.join(genres)}`")
+        lines.append(f"🎭 **Géneros:** `{', '.join(genres[:6])}`")
     if langs:
-        lines.append(f"🗣 **Idioma(s):** `{', '.join(langs)}`")
+        lines.append(f"🗣 **Idioma(s):** `{', '.join(langs[:6])}`")
     if servers:
         lines.append(f"🔌 **Servidores:** `{', '.join(servers[:8])}`")
+    for el in (extra_lines or []):
+        if str(el or "").strip():
+            lines.append(str(el).strip())
 
     if overview:
-        syn = overview[:380] + "..." if len(overview) > 380 else overview
+        used_len = sum(len(ln) + 1 for ln in lines) + 20
+        avail = max(80, min(320, 1000 - used_len))
+        syn = overview[:avail].rstrip() + ("..." if len(overview) > avail else "")
         lines.append(f"\n📖 **Sinopsis:**\n{syn}")
 
     txt = "\n".join(lines)
@@ -1172,19 +1236,30 @@ async def safe_send_photo_card(
     reply_markup: InlineKeyboardMarkup | None = None,
 ) -> Any:
     """Envía una foto con caption y teclado, cayendo a texto si falla o no hay cliente de fotos."""
+    cap = (caption or "")[:1020]
     if photo_url and hasattr(message, "reply_photo"):
         try:
             return await message.reply_photo(
                 photo=photo_url,
-                caption=caption,
-                parse_mode="Markdown",
+                caption=cap,
                 reply_markup=reply_markup,
             )
+        except BadRequest as exc:
+            err_name = type(exc).__name__.lower()
+            err_msg = str(exc).upper()
+            if "entity" in err_name or "ENTITY_BOUNDS_INVALID" in err_msg or "PARSE" in err_msg or "TOO_LONG" in err_msg:
+                with contextlib.suppress(Exception):
+                    return await message.reply_photo(
+                        photo=photo_url,
+                        caption=strip_markdown(cap)[:1000],
+                        parse_mode=ParseMode.DISABLED,
+                        reply_markup=reply_markup,
+                    )
         except Exception:
             pass
-    return await message.reply_text(
-        text=caption,
-        parse_mode="Markdown",
+    return await safe_reply_text(
+        message,
+        caption,
         reply_markup=reply_markup,
         disable_web_page_preview=False,
     )
@@ -1199,33 +1274,45 @@ async def safe_edit_panel(
     """Edita un panel interactivo manejando tanto mensajes con foto (edit_caption) como de texto (edit_text)."""
     has_photo = bool(getattr(query_message, "photo", None) or getattr(query_message, "caption", None))
     if has_photo and hasattr(query_message, "edit_caption"):
+        cap = (caption_or_text or "")[:1020]
         try:
             await query_message.edit_caption(
-                caption=caption_or_text,
-                parse_mode="Markdown",
+                caption=cap,
                 reply_markup=reply_markup,
             )
             return
+        except MessageNotModified:
+            return
+        except BadRequest as exc:
+            err_name = type(exc).__name__.lower()
+            err_msg = str(exc).upper()
+            if "entity" in err_name or "ENTITY_BOUNDS_INVALID" in err_msg or "PARSE" in err_msg or "TOO_LONG" in err_msg:
+                with contextlib.suppress(Exception):
+                    await query_message.edit_caption(
+                        caption=strip_markdown(cap)[:1000],
+                        parse_mode=ParseMode.DISABLED,
+                        reply_markup=reply_markup,
+                    )
+                    return
         except Exception:
             pass
     if hasattr(query_message, "edit_text"):
-        try:
-            await query_message.edit_text(
-                text=caption_or_text,
-                parse_mode="Markdown",
+        with contextlib.suppress(Exception):
+            await safe_edit_text(
+                query_message,
+                caption_or_text,
                 reply_markup=reply_markup,
                 disable_web_page_preview=False,
             )
-            return
-        except Exception:
-            pass
 
 
 def build_compucali_catalog_keyboard(
+    catalog_id: str,
     items: list[Any],
     route_type: str,
     page: int = 0,
     per_page: int = 6,
+    ranking_period: str = "week",
 ) -> InlineKeyboardMarkup:
     """Teclado interactivo para /estrenos y /ranking."""
     total = len(items)
@@ -1239,27 +1326,41 @@ def build_compucali_catalog_keyboard(
 
     rows: list[list[InlineKeyboardButton]] = [
         [
-            InlineKeyboardButton(_btn_lbl("movies", "Películas"), callback_data="est:movies:0"),
-            InlineKeyboardButton(_btn_lbl("tvshows", "Series"), callback_data="est:tvshows:0"),
-            InlineKeyboardButton(_btn_lbl("animes", "Animes"), callback_data="est:animes:0"),
-        ],
-        [
-            InlineKeyboardButton(_btn_lbl("ranking", "Ranking Top"), callback_data="rnk:week:0"),
+            InlineKeyboardButton(_btn_lbl("movies", "Películas"), callback_data=f"est:cat:{catalog_id}:movies"),
+            InlineKeyboardButton(_btn_lbl("tvshows", "Series"), callback_data=f"est:cat:{catalog_id}:tvshows"),
+            InlineKeyboardButton(_btn_lbl("animes", "Animes"), callback_data=f"est:cat:{catalog_id}:animes"),
         ]
     ]
+    if route_type == "ranking":
+        def _per_lbl(p: str, lbl: str) -> str:
+            return f"✅ {lbl}" if ranking_period == p else lbl
+        rows.append(
+            [
+                InlineKeyboardButton(_per_lbl("today", "Hoy"), callback_data=f"rnk:per:{catalog_id}:today"),
+                InlineKeyboardButton(_per_lbl("week", "Semana"), callback_data=f"rnk:per:{catalog_id}:week"),
+                InlineKeyboardButton(_per_lbl("month", "Mes"), callback_data=f"rnk:per:{catalog_id}:month"),
+            ]
+        )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(_btn_lbl("ranking", "🏆 Ranking Top"), callback_data=f"rnk:per:{catalog_id}:{ranking_period}"),
+            ]
+        )
 
-    for it in slice_items:
-        title = getattr(it, "title", "Título")
-        yr = getattr(it, "year", "")
-        lbl = f"🎬 {title}" + (f" ({yr})" if yr else "")
-        post_id = getattr(it, "post_id", 0)
-        slug = getattr(it, "slug", "")
-        ptype = getattr(it, "post_type", "movies")
+    icon_map = {"movies": "🎬", "tvshows": "📺", "animes": "🌸"}
+    for offset, it in enumerate(slice_items):
+        abs_idx = start + offset
+        title = str(getattr(it, "title", "Título") or "Título")
+        yr = str(getattr(it, "year", "") or "")
+        ptype = str(getattr(it, "post_type", "movies") or "movies")
+        icon = icon_map.get(ptype, "🎬")
+        lbl = f"{icon} {title}" + (f" ({yr})" if yr and yr not in title else "")
         rows.append(
             [
                 InlineKeyboardButton(
                     lbl[:52],
-                    callback_data=f"ccv:pick:{ptype}:{post_id}:{slug[:32]}",
+                    callback_data=f"est:pick:{catalog_id}:{abs_idx}",
                 )
             ]
         )
@@ -1267,12 +1368,12 @@ def build_compucali_catalog_keyboard(
     if total_pages > 1:
         nav: list[InlineKeyboardButton] = []
         if page > 0:
-            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"est:{route_type}:{page - 1}"))
-        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data="est:noop"))
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"est:pg:{catalog_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"est:noop:{catalog_id}"))
         if page + 1 < total_pages:
-            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"est:{route_type}:{page + 1}"))
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"est:pg:{catalog_id}:{page + 1}"))
         rows.append(nav)
 
-    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data="est:cancel")])
+    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"est:cancel:{catalog_id}")])
     return InlineKeyboardMarkup(rows)
 

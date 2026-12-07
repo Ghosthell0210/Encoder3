@@ -24,6 +24,11 @@ from config import (
     BotConfig,
 )
 from core import net_guard
+from core.archive_tools import (
+    cleanup_expired_workspace_files,
+    register_workspace_ttl,
+    unique_workspace_path,
+)
 from core.database import Database
 from core.error_classify import classify_download_error
 from core.fast_transfer import FastTransferPool
@@ -170,6 +175,7 @@ class CompressionJob:
     media_meta: dict[str, Any] = field(default_factory=dict)
     source_chat_id: int = 0
     source_message_id: int = 0
+    save_to_server: bool = False
 
 
 _AUDIO_LABELS = {
@@ -477,6 +483,7 @@ class QueueManager:
             "media_meta": dict(job.media_meta or {}),
             "source_chat_id": int(src_chat_id or 0),
             "source_message_id": int(src_msg_id or 0),
+            "save_to_server": bool(job.save_to_server),
             "created_at": float(job.created_at),
         }
 
@@ -559,6 +566,7 @@ class QueueManager:
                 media_meta=dict(row.get("media_meta") or {}),
                 source_chat_id=src_chat_id,
                 source_message_id=src_msg_id,
+                save_to_server=bool(row.get("save_to_server", False)),
             )
             await self.enqueue(job)
             restored += 1
@@ -684,6 +692,8 @@ class QueueManager:
         try:
             while self._running:
                 self.direct_store.cleanup_expired()
+                with contextlib.suppress(Exception):
+                    cleanup_expired_workspace_files(self.config.workspace_dir, self.config.data_dir)
                 await asyncio.sleep(300)
         except asyncio.CancelledError:
             return
@@ -990,25 +1000,64 @@ class QueueManager:
                         await asyncio.sleep(2.0)
             else:
                 delivered_via_link = True
+                ext_tracker = TransferProgressTracker()
                 await updater.update(
                     format_progress_card(
                         title=f"☁️ **Subiendo archivo >2GB vía `{uploader_pref}`...**",
                         filename=part_path.name,
+                        percent=0.0,
                         done_bytes=0,
                         total_bytes=part_size,
                         speed_text="Subiendo...",
+                        eta_sec=0.0,
                         resolution=res_txt,
+                        extra_line=f"**Parte:** `{part_num}/{total_parts_cnt}`" if total_parts_cnt > 1 else "",
                         job_id=job.job_id,
                         owner_telemetry=self._owner_telemetry(job),
                     ),
+                    reply_markup=build_job_cancel_keyboard(job.job_id),
                     force=True,
                 )
+
+                async def _ext_prog(done: int, total: int, reported_speed: float = 0.0) -> None:
+                    if job.cancel_event.is_set():
+                        raise JobCancelledError("Subida cancelada por el usuario.")
+                    eff_tot = total or part_size
+                    pct = (done / eff_tot * 100.0) if eff_tot > 0 else 0.0
+                    spd_bps, eta_s = ext_tracker.update(done, eff_tot, reported_speed)
+                    spd_lbl = f"{human_size(spd_bps)}/s" if spd_bps > 0 else "Calculando..."
+                    await updater.update(
+                        format_progress_card(
+                            title=f"☁️ **Subiendo archivo >2GB vía `{uploader_pref}`...**",
+                            filename=part_path.name,
+                            percent=pct,
+                            done_bytes=done,
+                            total_bytes=eff_tot,
+                            speed_text=spd_lbl,
+                            eta_sec=eta_s,
+                            resolution=res_txt,
+                            extra_line=f"**Parte:** `{part_num}/{total_parts_cnt}`" if total_parts_cnt > 1 else "",
+                            job_id=job.job_id,
+                            owner_telemetry=self._owner_telemetry(job),
+                        ),
+                        reply_markup=build_job_cancel_keyboard(job.job_id),
+                    )
+
                 if uploader_pref == "direct_http" and self.direct_store.enabled:
                     link = self.direct_store.register_file(part_path)
                 elif uploader_pref == "buzzheavier":
-                    link = await upload_to_buzzheavier(part_path)
+                    link = await upload_to_buzzheavier(
+                        part_path,
+                        on_progress=_ext_prog,
+                        cancel_event=job.cancel_event,
+                    )
                 else:
-                    link = await upload_to_gofile(part_path, token=self.config.gofile_token)
+                    link = await upload_to_gofile(
+                        part_path,
+                        token=self.config.gofile_token,
+                        on_progress=_ext_prog,
+                        cancel_event=job.cancel_event,
+                    )
 
                 msg_txt = (
                     f"🔗 **Enlace de Descarga ({safe_code(uploader_pref, 24)})**\n"
@@ -1638,7 +1687,7 @@ class QueueManager:
                 # 5) DIVISIÓN SI EXCEDE LÍMITE Y NO SE USA SUBIDA EXTERNA
                 files_to_send = [output_path]
                 user_wants_parts = getattr(job.options, "split_parts_mb", 0) != 0
-                if out_size > max_tg and (uploader_pref == "split" or user_wants_parts):
+                if not job.save_to_server and out_size > max_tg and (uploader_pref == "split" or user_wants_parts):
                     files_to_send = await split_file_parts(
                         output_path, job_dir / "parts", info.duration, max_part_bytes=max_tg - 10 * 1024 * 1024
                     )
@@ -1656,7 +1705,32 @@ class QueueManager:
                 )
 
                 active_batch = self._batches.get(job.batch_id) if job.batch_id else None
-                if active_batch is not None:
+                if job.save_to_server:
+                    job.stage = "Guardando en servidor (/ls)"
+                    final_name = job.filename or output_path.name
+                    if output_path.suffix and Path(final_name).suffix.lower() != output_path.suffix.lower():
+                        final_name = f"{Path(final_name).stem}{output_path.suffix}"
+                    saved_path = unique_workspace_path(self.config.workspace_dir, final_name)
+                    try:
+                        shutil.move(str(output_path), str(saved_path))
+                    except OSError:
+                        shutil.copy2(str(output_path), str(saved_path))
+                        with contextlib.suppress(OSError):
+                            output_path.unlink(missing_ok=True)
+                    register_workspace_ttl(self.config.workspace_dir, self.config.data_dir, saved_path)
+                    dest_chat_id, _dest_title = await self._resolve_destination_chat(job)
+                    saved_msg = (
+                        f"💾 **Guardado en Servidor (`/ls`)**\n"
+                        f"`{DIVIDER}`\n"
+                        f"├ **Archivo:** `{safe_code(saved_path.name, 64)}`\n"
+                        f"├ **Tamaño:** `{human_size(out_size)}`\n"
+                        f"├ **Retención:** `48 horas` (auto-eliminación programada)\n"
+                        f"└ Usa `/ls` para verlo, enviarlo a Telegram, comprimirlo o borrarlo."
+                    )
+                    await self._send_text_safe(dest_chat_id, saved_msg)
+                    if dest_chat_id != job.chat_id:
+                        await self._send_text_safe(job.chat_id, saved_msg)
+                elif active_batch is not None:
                     defer_cleanup = True
                     metrics = await monitor.stop()
                     # Liberar archivo de entrada crudo si ya fue comprimido/remuxeado en otro archivo
@@ -1713,17 +1787,18 @@ class QueueManager:
                         await self._flush_ready_batch_items(active_batch.batch_id, only_contiguous=False)
                     return
 
-                job.stage = "Entregando resultado"
-                delivered_via_link = await self._deliver_raw_stream_parts(
-                    job=job,
-                    files_to_send=files_to_send,
-                    caption=caption,
-                    thumb_path=thumb_path,
-                    duration_sec=int(info.duration),
-                    width=int(info.width),
-                    height=int(info.height),
-                    updater=updater,
-                )
+                else:
+                    job.stage = "Entregando resultado"
+                    delivered_via_link = await self._deliver_raw_stream_parts(
+                        job=job,
+                        files_to_send=files_to_send,
+                        caption=caption,
+                        thumb_path=thumb_path,
+                        duration_sec=int(info.duration),
+                        width=int(info.width),
+                        height=int(info.height),
+                        updater=updater,
+                    )
             else:
                 elapsed = time.monotonic() - t_start
 

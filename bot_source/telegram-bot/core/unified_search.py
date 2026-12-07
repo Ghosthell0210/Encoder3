@@ -1,4 +1,4 @@
-"""Buscador unificado multi-sitio (CompucaliTV + AnimeYT) con ranking y deduplicación."""
+"""Buscador unificado multi-sitio (CompucaliTV + AnimeYT + 3 webs de Donghua) con ranking y deduplicación."""
 
 from __future__ import annotations
 
@@ -9,17 +9,42 @@ import unicodedata
 
 from core.animeyt import AnimeYTSearchResult, search_animeyt
 from core.compucalitv import CompucaliSearchResult, search_compucalitv
+from core.donghua_search import DonghuaSearchResult, search_donghuas
 
 logger = logging.getLogger("hydrocompress.unified_search")
+
+DONGHUA_SITES: frozenset[str] = frozenset({"seriesdonghua", "donghualife", "xiansear"})
+
+_SITE_BADGES: dict[str, str] = {
+    "compucalitv": "🎬",
+    "animeyt": "🌸",
+    "seriesdonghua": "🐉",
+    "donghualife": "🐲",
+    "xiansear": "⚔️",
+}
+
+_SITE_LABELS: dict[str, str] = {
+    "compucalitv": "CompucaliTV",
+    "animeyt": "AnimeYT",
+    "seriesdonghua": "SeriesDonghua",
+    "donghualife": "DonghuaLife",
+    "xiansear": "Xiansear",
+}
+
+_SITE_ID_PREFIX: dict[str, str] = {
+    "seriesdonghua": "sd",
+    "donghualife": "dl",
+    "xiansear": "xs",
+}
 
 
 @dataclass(slots=True)
 class UnifiedSearchItem:
-    source_site: str  # "compucalitv" | "animeyt"
+    source_site: str  # "compucalitv" | "animeyt" | "seriesdonghua" | "donghualife" | "xiansear"
     item_id: str
     title: str
     url: str
-    post_type: str = ""  # movies | tvshows | animes | pelicula | tv
+    post_type: str = ""  # movies | tvshows | animes | pelicula | tv | donghua
     year: str = ""
     rating: str = ""
     runtime_min: int = 0
@@ -27,12 +52,16 @@ class UnifiedSearchItem:
     poster_url: str = ""
 
     @property
+    def is_donghua(self) -> bool:
+        return self.source_site in DONGHUA_SITES
+
+    @property
     def site_badge(self) -> str:
-        return "🌸" if self.source_site == "animeyt" else "🎬"
+        return _SITE_BADGES.get(self.source_site, "🎬")
 
     @property
     def site_label(self) -> str:
-        return "AnimeYT" if self.source_site == "animeyt" else "CompucaliTV"
+        return _SITE_LABELS.get(self.source_site, self.source_site or "Web")
 
 
 def _norm_text(raw: str) -> str:
@@ -64,20 +93,32 @@ async def search_unified(
     query: str,
     *,
     source: str = "all",
-    limit: int = 24,
+    limit: int = 30,
 ) -> list[UnifiedSearchItem]:
-    """Busca en CompucaliTV y AnimeYT en paralelo y devuelve resultados unificados."""
+    """Busca en CompucaliTV, AnimeYT y las 3 webs de Donghua en paralelo."""
     clean_q = " ".join((query or "").split()).strip()
     if len(clean_q) < 2:
         return []
 
     want_ccv = source in {"all", "compucalitv"}
     want_ayt = source in {"all", "animeyt"}
+    want_dgh = source in {"all", "donghuas"} or source in DONGHUA_SITES
+    dgh_site = source if source in DONGHUA_SITES else "all"
 
     ccv_task = search_compucalitv(clean_q, limit=18) if want_ccv else asyncio.sleep(0, result=[])
     ayt_task = search_animeyt(clean_q, limit=18) if want_ayt else asyncio.sleep(0, result=[])
+    dgh_task = (
+        search_donghuas(clean_q, site=dgh_site, limit=18)
+        if want_dgh
+        else asyncio.sleep(0, result=[])
+    )
 
-    ccv_res, ayt_res = await asyncio.gather(ccv_task, ayt_task, return_exceptions=True)
+    ccv_res, ayt_res, dgh_res = await asyncio.gather(
+        ccv_task,
+        ayt_task,
+        dgh_task,
+        return_exceptions=True,
+    )
 
     ccv_items: list[UnifiedSearchItem] = []
     if isinstance(ccv_res, list):
@@ -122,15 +163,46 @@ async def search_unified(
     elif isinstance(ayt_res, Exception):
         logger.debug("Error buscando en AnimeYT (%s): %s", clean_q, ayt_res)
 
-    # Intercalar por relevancia y diversidad de fuente para que ambos catálogos brillen arriba
-    ccv_items.sort(key=lambda it: _relevance_score(clean_q, it.title, it.source_site), reverse=True)
-    ayt_items.sort(key=lambda it: _relevance_score(clean_q, it.title, it.source_site), reverse=True)
+    dgh_buckets: dict[str, list[UnifiedSearchItem]] = {
+        "seriesdonghua": [],
+        "donghualife": [],
+        "xiansear": [],
+    }
+    if isinstance(dgh_res, list):
+        for r in dgh_res:
+            if not isinstance(r, DonghuaSearchResult):
+                continue
+            pref = _SITE_ID_PREFIX.get(r.source_site, "dg")
+            item = UnifiedSearchItem(
+                source_site=r.source_site,
+                item_id=f"{pref}_{r.post_id}",
+                title=r.title,
+                url=r.url,
+                post_type=r.post_type or "donghua",
+                year=r.year,
+                overview=r.status,
+                poster_url=r.poster_url,
+            )
+            dgh_buckets.setdefault(r.source_site, []).append(item)
+    elif isinstance(dgh_res, Exception):
+        logger.debug("Error buscando en donghuas (%s): %s", clean_q, dgh_res)
+
+    # Intercalar por relevancia y diversidad de fuente para que todos los catálogos brillen arriba
+    all_buckets: list[list[UnifiedSearchItem]] = [
+        ccv_items,
+        ayt_items,
+        dgh_buckets["seriesdonghua"],
+        dgh_buckets["donghualife"],
+        dgh_buckets["xiansear"],
+    ]
+    for bucket in all_buckets:
+        bucket.sort(key=lambda it: _relevance_score(clean_q, it.title, it.source_site), reverse=True)
 
     merged: list[UnifiedSearchItem] = []
     seen_urls: set[str] = set()
-    max_len = max(len(ccv_items), len(ayt_items))
+    max_len = max((len(b) for b in all_buckets), default=0)
     for i in range(max_len):
-        for bucket in (ccv_items, ayt_items):
+        for bucket in all_buckets:
             if i < len(bucket):
                 cand = bucket[i]
                 norm_u = cand.url.rstrip("/").lower()

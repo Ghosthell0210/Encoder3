@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import re
 import shutil
 import tarfile
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +44,10 @@ _MULTIPART_Z_RE = re.compile(r"^(.+)\.z(\d{2})$", re.IGNORECASE)
 _MULTIPART_R_RE = re.compile(r"^(.+)\.r(\d{2})$", re.IGNORECASE)
 
 
+DEFAULT_WORKSPACE_TTL_HOURS: float = 48.0
+_TTL_FILENAME = "workspace_ttl.json"
+
+
 @dataclass(slots=True)
 class WorkspaceEntry:
     name: str
@@ -50,6 +56,135 @@ class WorkspaceEntry:
     size: int
     is_archive: bool
     is_video: bool
+    ttl_remaining_sec: int = 0
+
+
+def unique_workspace_path(workspace_root: Path, filename: str) -> Path:
+    """Devuelve una ruta segura y sin colisiones dentro de workspace_root."""
+    root = workspace_root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    raw = (filename or "archivo.bin").strip()
+    clean = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in raw).strip(" .")
+    if not clean:
+        clean = "archivo.bin"
+    candidate = resolve_workspace_path(root, clean)
+    if not candidate.exists():
+        return candidate
+    stem = candidate.stem[:96] or "archivo"
+    suffix = candidate.suffix
+    idx = 2
+    while True:
+        alt = resolve_workspace_path(root, f"{stem} ({idx}){suffix}")
+        if not alt.exists():
+            return alt
+        idx += 1
+
+
+def _ttl_file(data_dir: Path) -> Path:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    return data_dir / _TTL_FILENAME
+
+
+def load_workspace_ttl(data_dir: Path) -> dict[str, float]:
+    fp = _ttl_file(data_dir)
+    if not fp.is_file():
+        return {}
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, float] = {}
+        for k, v in raw.items():
+            key = str(k or "").strip().replace("\\", "/").lstrip("/")
+            if not key:
+                continue
+            with contextlib.suppress(TypeError, ValueError):
+                ts = float(v)
+                if ts > 0:
+                    out[key] = ts
+        return out
+    except Exception:
+        return {}
+
+
+def _save_workspace_ttl(data_dir: Path, mapping: dict[str, float]) -> None:
+    fp = _ttl_file(data_dir)
+    tmp = fp.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps(mapping, indent=2, sort_keys=True), encoding="utf-8")
+        tmp.replace(fp)
+    except OSError as exc:
+        logger.debug("No se pudo guardar %s: %s", fp, exc)
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
+def register_workspace_ttl(
+    workspace_root: Path,
+    data_dir: Path,
+    saved_path: Path,
+    ttl_hours: float = DEFAULT_WORKSPACE_TTL_HOURS,
+) -> float:
+    """Registra la expiración (48h por defecto) de un archivo guardado en /ls."""
+    root = workspace_root.resolve()
+    rel = saved_path.resolve().relative_to(root).as_posix()
+    expires_at = time.time() + max(0.01, float(ttl_hours)) * 3600.0
+    mapping = load_workspace_ttl(data_dir)
+    mapping[rel] = expires_at
+    _save_workspace_ttl(data_dir, mapping)
+    return expires_at
+
+
+def remove_workspace_ttl(data_dir: Path, rel_path: str) -> None:
+    norm = (rel_path or "").strip().replace("\\", "/").strip("/")
+    if not norm:
+        return
+    mapping = load_workspace_ttl(data_dir)
+    changed = False
+    prefix = f"{norm}/"
+    for k in list(mapping.keys()):
+        if k == norm or k.startswith(prefix):
+            mapping.pop(k, None)
+            changed = True
+    if changed:
+        _save_workspace_ttl(data_dir, mapping)
+
+
+def cleanup_expired_workspace_files(workspace_root: Path, data_dir: Path) -> int:
+    """Elimina archivos de /ls cuya ventana de 48h haya vencido y limpia el registro TTL."""
+    mapping = load_workspace_ttl(data_dir)
+    if not mapping:
+        return 0
+    root = workspace_root.resolve()
+    now = time.time()
+    removed = 0
+    changed = False
+    for rel, expires_at in list(mapping.items()):
+        try:
+            target = resolve_workspace_path(root, rel)
+        except PermissionError:
+            mapping.pop(rel, None)
+            changed = True
+            continue
+        if not target.exists():
+            mapping.pop(rel, None)
+            changed = True
+            continue
+        if expires_at <= now:
+            try:
+                if target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+                else:
+                    target.unlink(missing_ok=True)
+                removed += 1
+            except OSError as exc:
+                logger.debug("No se pudo eliminar archivo expirado %s: %s", target, exc)
+            if not target.exists():
+                mapping.pop(rel, None)
+                changed = True
+    if changed:
+        _save_workspace_ttl(data_dir, mapping)
+    return removed
 
 
 def resolve_workspace_path(workspace_root: Path, rel_path: str) -> Path:
@@ -81,11 +216,17 @@ def is_video_file(path: Path) -> bool:
     return path.suffix.lower() in VIDEO_EXTENSIONS
 
 
-def list_workspace_dir(workspace_root: Path, rel_path: str = "") -> list[WorkspaceEntry]:
+def list_workspace_dir(
+    workspace_root: Path,
+    rel_path: str = "",
+    data_dir: Path | None = None,
+) -> list[WorkspaceEntry]:
     target = resolve_workspace_path(workspace_root, rel_path)
     if not target.exists() or not target.is_dir():
         return []
     root = workspace_root.resolve()
+    ttl_map = load_workspace_ttl(data_dir) if data_dir is not None else {}
+    now = time.time()
     entries: list[WorkspaceEntry] = []
     with os.scandir(target) as it:
         for item in it:
@@ -94,7 +235,10 @@ def list_workspace_dir(workspace_root: Path, rel_path: str = "") -> list[Workspa
             p = Path(item.path)
             is_dir = item.is_dir(follow_symlinks=False)
             size = 0 if is_dir else item.stat(follow_symlinks=False).st_size
+            rel_posix = p.relative_to(root).as_posix()
             rel = str(p.relative_to(root))
+            exp = ttl_map.get(rel_posix, 0.0)
+            rem_sec = max(0, int(exp - now)) if exp > now else 0
             entries.append(
                 WorkspaceEntry(
                     name=item.name,
@@ -103,6 +247,7 @@ def list_workspace_dir(workspace_root: Path, rel_path: str = "") -> list[Workspa
                     size=size,
                     is_archive=(not is_dir and is_archive_file(p)),
                     is_video=(not is_dir and is_video_file(p)),
+                    ttl_remaining_sec=rem_sec,
                 )
             )
     entries.sort(key=lambda e: (not e.is_dir, e.name.lower()))

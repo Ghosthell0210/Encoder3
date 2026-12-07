@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -310,4 +311,118 @@ async def download_gofile_via_browser(
         dest_path.unlink(missing_ok=True)
         raise GofileBrowserError("GoFile devolvió HTML incluso desde el navegador Chromium.")
     return dest_path
+
+
+async def download_via_browser_click(
+    page_url: str,
+    dest_dir: Path,
+    bin_dir: Path | None = None,
+    cancel_event: asyncio.Event | None = None,
+    timeout_sec: float = 180.0,
+) -> Path:
+    """Abre una página de descarga protegida por JS/temporizador (MegaUp, Transfer.it) y captura la descarga real."""
+    safe_env = build_disk_safe_env(bin_dir)
+    _register_local_site_packages(_disk_base_dir(bin_dir))
+    exe = find_playwright_chromium_executable(bin_dir)
+    if not is_playwright_available() or exe is None or bool(find_missing_shared_libs(exe, safe_env)):
+        ok, msg = await asyncio.to_thread(ensure_playwright_chromium, bin_dir)
+        if not ok:
+            raise GofileBrowserError(f"Playwright/Chromium no disponible para descarga web: {msg}")
+        safe_env = build_disk_safe_env(bin_dir)
+        exe = find_playwright_chromium_executable(bin_dir)
+    if safe_env.get("LD_LIBRARY_PATH"):
+        os.environ["LD_LIBRARY_PATH"] = safe_env["LD_LIBRARY_PATH"]
+
+    from playwright.async_api import async_playwright
+
+    launch_kwargs: dict[str, Any] = {
+        "headless": True,
+        "env": safe_env,
+        "args": [
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--mute-audio",
+            "--disable-blink-features=AutomationControlled",
+        ],
+    }
+    if exe is not None and os.path.exists(exe):
+        launch_kwargs["executable_path"] = str(exe)
+    pw_proxy = net_guard.playwright_proxy_config(net_guard.get_active_proxy(page_url))
+    if pw_proxy is not None:
+        launch_kwargs["proxy"] = pw_proxy
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    saved_path: Path | None = None
+
+    async with async_playwright() as p:
+        try:
+            browser = await p.chromium.launch(**launch_kwargs)
+        except Exception as exc:  # noqa: BLE001
+            raise GofileBrowserError(f"No se pudo lanzar Chromium para descarga web: {str(exc)[-240:]}") from exc
+        try:
+            ctx = await browser.new_context(
+                user_agent=_UA,
+                locale="en-US",
+                viewport={"width": 1280, "height": 720},
+                ignore_https_errors=True,
+                accept_downloads=True,
+            )
+
+            async def _block_heavy(route: Any) -> None:
+                if route.request.resource_type in _BLOCKED_RESOURCES:
+                    await route.abort()
+                else:
+                    await route.continue_()
+
+            await ctx.route("**/*", _block_heavy)
+            page = await ctx.new_page()
+
+            async with page.expect_download(timeout=int(max(45.0, timeout_sec) * 1000)) as dl_info:
+                with contextlib.suppress(Exception):
+                    await page.goto(page_url, wait_until="domcontentloaded", timeout=35_000)
+
+                # Esperar temporizadores JS (MegaUp ~5s, Transfer.it SPA carga dinámica) e intentar clicks seguros
+                selectors = [
+                    "a.btn-free",
+                    "a#downloadButton",
+                    "a[href*='download.megaup.net']",
+                    "a[href*='download']",
+                    "button:has-text('Download')",
+                    "button:has-text('Descargar')",
+                    "a:has-text('Download')",
+                    "a:has-text('Descargar')",
+                    "button[type='submit']",
+                ]
+                for attempt in range(18):
+                    if cancel_event and cancel_event.is_set():
+                        raise GofileBrowserError("Descarga cancelada por el usuario.")
+                    for sel in selectors:
+                        loc = page.locator(sel).first
+                        try:
+                            if await loc.count() > 0 and await loc.is_visible():
+                                await loc.click(timeout=2000)
+                        except Exception:
+                            pass
+                    await asyncio.sleep(1.2 if attempt < 8 else 1.8)
+
+            download = await dl_info.value
+            raw_fn = (download.suggested_filename or "").strip() or "descarga_web.bin"
+            clean_fn = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in raw_fn).strip(" .") or "descarga_web.bin"
+            saved_path = dest_dir / clean_fn
+            await download.save_as(str(saved_path))
+        finally:
+            with contextlib.suppress(Exception):
+                await browser.close()
+
+    if saved_path is None or not saved_path.is_file() or saved_path.stat().st_size == 0:
+        if saved_path is not None:
+            saved_path.unlink(missing_ok=True)
+        raise GofileBrowserError("Chromium no capturó ningún archivo descargado desde el servidor.")
+    head = saved_path.read_bytes()[:96].lstrip().lower()
+    if head.startswith((b"<!doctype", b"<html", b"<head", b"<title", b"<?xml")):
+        saved_path.unlink(missing_ok=True)
+        raise GofileBrowserError("El servidor devolvió una página HTML en lugar del archivo.")
+    return saved_path
 
