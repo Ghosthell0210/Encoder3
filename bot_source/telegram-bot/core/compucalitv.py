@@ -10,12 +10,12 @@ import re
 import time
 import unicodedata
 from typing import Any
-from urllib.parse import urlencode, urlparse
+from urllib.parse import unquote, urlencode, urlparse
 
 import aiohttp
 
 from core.ffmpeg_bootstrap import has_curl_cffi
-from core.host_extractors import identify_file_host
+from core.host_extractors import identify_file_host, sort_urls_by_host_health
 from core.web_sniffer import _validate_external_url
 
 logger = logging.getLogger("hydrocompress.compucalitv")
@@ -533,6 +533,26 @@ def _parse_download_items(raw_items: Any) -> list[CompucaliDownloadSource]:
         q_lbl = str(item.get("quality") or "").strip()
         res_lbl = str(item.get("resolution") or "").strip()
         sz_lbl = str(item.get("size") or "").strip()
+        fmt_lbl = str(item.get("format") or "").strip()
+        height = _parse_resolution_height(q_lbl, res_lbl)
+        if height == 0 and fmt_lbl:
+            height = _parse_resolution_height(fmt_lbl, "")
+        if height == 0 and u.startswith(("http://", "https://")):
+            u_path = unquote(urlparse(u).path or "").lower()
+            m_res = re.search(
+                r"(?<![a-z0-9])(2160p?|4k|1440p?|1080p?|720p?|480p?|360p?)(?![a-z0-9])",
+                u_path,
+            )
+            if m_res:
+                height = _parse_resolution_height(m_res.group(1), "")
+
+        raw_prov = str(item.get("provider") or item.get("server") or "").strip().lower()
+        if not raw_prov:
+            if u.lower().startswith("magnet:?"):
+                raw_prov = "magnet"
+            else:
+                raw_prov = identify_file_host(u) or (urlparse(u).hostname or "").lower().removeprefix("www.")
+
         out.append(
             CompucaliDownloadSource(
                 url=u,
@@ -540,10 +560,10 @@ def _parse_download_items(raw_items: Any) -> list[CompucaliDownloadSource]:
                 resolution=res_lbl,
                 size_label=sz_lbl,
                 size_bytes=_parse_size_bytes(sz_lbl),
-                format_name=str(item.get("format") or "").strip(),
-                provider=str(item.get("provider") or item.get("server") or "").strip().lower(),
+                format_name=fmt_lbl,
+                provider=raw_prov,
                 lang=str(item.get("language") or item.get("lang") or "").strip(),
-                height=_parse_resolution_height(q_lbl, res_lbl),
+                height=height,
             )
         )
     return out
@@ -800,70 +820,298 @@ async def probe_compucalitv_series_stats(
     }
 
 
+_PROVIDER_LABELS: dict[str, str] = {
+    "pixeldrain": "Pixeldrain",
+    "gofile": "GoFile",
+    "mediafire": "MediaFire",
+    "mega": "Mega",
+    "transfer": "Transfer.it",
+    "megaup": "MegaUp",
+    "buzzheavier": "Buzzheavier",
+    "gdrive": "Google Drive",
+    "dropbox": "Dropbox",
+    "krakenfiles": "KrakenFiles",
+    "1fichier": "1Fichier",
+    "bunkr": "Bunkr",
+    "vimeos": "Vimeos",
+    "videoapp": "VideoApp",
+    "ok": "OK.ru",
+    "filemoon": "Filemoon",
+    "voe": "Voe",
+    "magnet": "Magnet",
+}
+
+_HOST_PRIO_ORDER: dict[str, int] = {
+    "pixeldrain": 0,
+    "gofile": 1,
+    "mediafire": 2,
+    "mega": 3,
+    "transfer": 4,
+    "megaup": 5,
+    "buzzheavier": 6,
+    "gdrive": 7,
+    "dropbox": 8,
+    "krakenfiles": 9,
+    "1fichier": 12,
+}
+
+
+def format_compucali_provider_label(provider: str, url: str = "") -> str:
+    """Devuelve nombre legible del servidor a partir del proveedor o URL."""
+    key = (provider or "").strip().lower()
+    if not key and url:
+        low_u = url.lower()
+        if low_u.startswith("magnet:?"):
+            key = "magnet"
+        else:
+            key = identify_file_host(url) or (urlparse(url).hostname or "").lower().removeprefix("www.")
+    if key in _PROVIDER_LABELS:
+        return _PROVIDER_LABELS[key]
+    for tok, lbl in _PROVIDER_LABELS.items():
+        if tok in key or (url and tok in url.lower()):
+            return lbl
+    if key:
+        stem = key.split(".")[0]
+        return stem.capitalize() if len(stem) >= 2 else key
+    return "Servidor"
+
+
+def _height_bucket_and_sort(h: int, max_height: int | None) -> tuple[int, int]:
+    """Calcula (bucket, clave_altura) priorizando siempre exactitud y mayor resolución dentro del tope."""
+    if max_height and max_height > 0:
+        if h == max_height:
+            return (0, -h)
+        if 0 < h < max_height:
+            return (1, -h)
+        if h == 0:
+            return (2, 0)
+        return (3, h)
+    if h > 0:
+        return (0, -h)
+    return (1, 0)
+
+
+@dataclass(slots=True)
+class CompucaliServerCandidate:
+    index: int
+    kind: str  # "host" | "embed" | "magnet"
+    provider: str
+    label: str
+    url: str
+    height: int = 0
+    size_bytes: int = 0
+    size_label: str = ""
+    lang: str = ""
+    quality: str = ""
+    matches_height: bool = True
+    button_label: str = ""
+
+
 def rank_compucalitv_sources(
     post: CompucaliPost,
     max_height: int | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
-    """Ordena (embed_urls, direct_host_urls, magnet_urls) según la resolución solicitada."""
-    def _embed_priority(src: CompucaliPlayerSource) -> tuple[int, int]:
+    """Ordena (embed_urls, direct_host_urls, magnet_urls) priorizando estrictamente la resolución solicitada."""
+    def _embed_priority(src: CompucaliPlayerSource) -> tuple[int, int, int]:
         low = src.url.lower()
         host_prio = 0 if "vimeos" in low else (1 if "videoapp" in low else 2)
         h = src.height or 1080
-        if max_height and max_height > 0:
-            fit = 0 if h <= max_height else 1
-            return (fit, host_prio)
-        return (host_prio, -h)
+        hb, hs = _height_bucket_and_sort(h, max_height)
+        return (hb, hs, host_prio)
 
-    embeds = [s.url for s in sorted(post.player_sources, key=_embed_priority)]
+    embeds: list[str] = []
+    for s in sorted(post.player_sources, key=_embed_priority):
+        u = s.url.strip()
+        if u and u not in embeds:
+            embeds.append(u)
 
-    def _dl_priority(src: CompucaliDownloadSource) -> tuple[int, int, int]:
-        h = src.height or 0
-        if max_height and max_height > 0:
-            if 0 < h <= max_height:
-                return (0, -h, src.size_bytes)
-            return (1, h, src.size_bytes)
-        return (0, -h, -src.size_bytes)
+    direct_hosts: list[tuple[int, int, int, int, str]] = []
+    magnets_ranked: list[tuple[int, int, int, str]] = []
 
-    sorted_dls = sorted(post.downloads, key=_dl_priority)
-    host_prio_order = {
-        "pixeldrain": 0,
-        "gofile": 1,
-        "mediafire": 2,
-        "mega": 3,
-        "transfer": 4,
-        "megaup": 5,
-        "buzzheavier": 6,
-        "gdrive": 7,
-        "dropbox": 8,
-        "krakenfiles": 9,
-        "1fichier": 12,
-    }
-    direct_hosts: list[tuple[int, int, int, str]] = []
-    magnets: list[str] = []
-
-    for dl in sorted_dls:
+    for dl in post.downloads:
         u = dl.url.strip()
+        if not u:
+            continue
+        h_val = dl.height or 0
+        hb, hs = _height_bucket_and_sort(h_val, max_height)
         if u.lower().startswith("magnet:?"):
-            if u not in magnets:
-                magnets.append(u)
+            magnets_ranked.append((hb, hs, -int(dl.size_bytes or 0), u))
             continue
         if not u.startswith(("http://", "https://")):
             continue
         fhost = identify_file_host(u)
-        if fhost:
-            prio = host_prio_order.get(fhost, 10)
-            low_u = u.lower()
-            is_folder_link = 1 if ("/folder/" in low_u or "/dir/" in low_u) else 0
-            h_bucket = 0 if (not max_height or (0 < dl.height <= max_height)) else 1
-            direct_hosts.append((h_bucket, is_folder_link, prio, u))
+        prio = _HOST_PRIO_ORDER.get(fhost, 10) if fhost else 25
+        low_u = u.lower()
+        is_folder_link = 1 if ("/folder/" in low_u or "/dir/" in low_u) else 0
+        direct_hosts.append((hb, hs, is_folder_link, prio, u))
 
-    direct_hosts.sort(key=lambda t: (t[0], t[1], t[2]))
+    direct_hosts.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
     seen_hosts: list[str] = []
-    for _, _, _, u in direct_hosts:
+    for _, _, _, _, u in direct_hosts:
         if u not in seen_hosts:
             seen_hosts.append(u)
 
+    magnets_ranked.sort(key=lambda t: (t[0], t[1], t[2]))
+    magnets: list[str] = []
+    for _, _, _, u in magnets_ranked:
+        if u not in magnets:
+            magnets.append(u)
+
     return embeds, seen_hosts, magnets
+
+
+def sort_compucalitv_hosts_by_health(
+    host_urls: list[str],
+    post: CompucaliPost,
+    max_height: int | None = None,
+) -> list[str]:
+    """Reordena por salud de host SOLO dentro de cada grupo de resolución, sin bajar 1080p debajo de 720p."""
+    url_height: dict[str, int] = {}
+    for dl in post.downloads:
+        u = dl.url.strip()
+        if u and u not in url_height:
+            url_height[u] = dl.height or 0
+
+    buckets: dict[tuple[int, int], list[str]] = {}
+    for u in host_urls:
+        h = url_height.get(u, 0)
+        key = _height_bucket_and_sort(h, max_height)
+        buckets.setdefault(key, []).append(u)
+
+    ordered: list[str] = []
+    for bkey in sorted(buckets.keys()):
+        ordered.extend(sort_urls_by_host_health(buckets[bkey]))
+    return ordered
+
+
+def list_compucalitv_server_candidates(
+    post: CompucaliPost,
+    max_height: int | None = None,
+    *,
+    exclude_urls: set[str] | None = None,
+    sort_health: bool = True,
+) -> list[CompucaliServerCandidate]:
+    """Construye catálogo estructurado de servidores (directos, embeds y magnets) ordenado por calidad."""
+    embeds, host_urls, magnet_urls = rank_compucalitv_sources(post, max_height=max_height)
+    if sort_health and host_urls:
+        host_urls = sort_compucalitv_hosts_by_health(host_urls, post, max_height=max_height)
+
+    excluded = {str(u).strip() for u in (exclude_urls or set()) if str(u).strip()}
+    dl_by_url: dict[str, CompucaliDownloadSource] = {}
+    for dl in post.downloads:
+        u = dl.url.strip()
+        if u and u not in dl_by_url:
+            dl_by_url[u] = dl
+    ps_by_url: dict[str, CompucaliPlayerSource] = {}
+    for ps in post.player_sources:
+        u = ps.url.strip()
+        if u and u not in ps_by_url:
+            ps_by_url[u] = ps
+
+    raw_entries: list[tuple[tuple[int, int, int], CompucaliServerCandidate]] = []
+    seen: set[str] = set()
+
+    def _is_match(h: int, is_embed: bool = False) -> bool:
+        if not max_height or max_height <= 0:
+            return True
+        if h > 0:
+            return h == max_height
+        return False if not is_embed else (max_height >= 720)
+
+    def _fmt_btn(kind: str, label: str, h: int, sz_lbl: str, sz_b: int) -> str:
+        res_t = f" · {h}p" if h > 0 else ""
+        sz_t = ""
+        if sz_lbl:
+            sz_t = f" · {sz_lbl}"
+        elif sz_b > 0:
+            sz_t = f" · {sz_b / (1024**3):.1f} GB" if sz_b >= 1024**3 else f" · {max(1, round(sz_b / (1024**2)))} MB"
+        if kind == "embed":
+            return f"▶️ {label} (Embed){res_t}"[:46]
+        if kind == "magnet":
+            return f"🧲 Magnet{res_t}{sz_t}"[:46]
+        return f"🟢 {label}{res_t}{sz_t}"[:46]
+
+    for pos, u in enumerate(host_urls):
+        if u in excluded or u in seen:
+            continue
+        seen.add(u)
+        dl = dl_by_url.get(u)
+        h = int(dl.height if dl else 0)
+        hb, hs = _height_bucket_and_sort(h, max_height)
+        prov = (dl.provider if dl else "") or identify_file_host(u) or (urlparse(u).hostname or "").lower()
+        lbl = format_compucali_provider_label(prov, u)
+        sz_b = int(dl.size_bytes if dl else 0)
+        sz_l = str(dl.size_label if dl else "")
+        cand = CompucaliServerCandidate(
+            index=0,
+            kind="host",
+            provider=prov,
+            label=lbl,
+            url=u,
+            height=h,
+            size_bytes=sz_b,
+            size_label=sz_l,
+            lang=str(dl.lang if dl else ""),
+            quality=str(dl.quality if dl else ""),
+            matches_height=_is_match(h, False),
+            button_label=_fmt_btn("host", lbl, h, sz_l, sz_b),
+        )
+        raw_entries.append(((hb, hs, 0, pos), cand))
+
+    for pos, u in enumerate(embeds):
+        if u in excluded or u in seen:
+            continue
+        seen.add(u)
+        ps = ps_by_url.get(u)
+        h = int((ps.height if ps else 0) or 0)
+        hb, hs = _height_bucket_and_sort(h or 1080, max_height)
+        prov = (urlparse(u).hostname or "").lower().removeprefix("www.")
+        lbl = format_compucali_provider_label(prov, u)
+        cand = CompucaliServerCandidate(
+            index=0,
+            kind="embed",
+            provider=prov,
+            label=lbl,
+            url=u,
+            height=h,
+            lang=str(ps.lang if ps else ""),
+            quality=str(ps.quality if ps else ""),
+            matches_height=_is_match(h, True),
+            button_label=_fmt_btn("embed", lbl, h, "", 0),
+        )
+        raw_entries.append(((hb, hs, 1, pos), cand))
+
+    for pos, u in enumerate(magnet_urls):
+        if u in excluded or u in seen:
+            continue
+        seen.add(u)
+        dl = dl_by_url.get(u)
+        h = int(dl.height if dl else 0)
+        hb, hs = _height_bucket_and_sort(h, max_height)
+        sz_b = int(dl.size_bytes if dl else 0)
+        sz_l = str(dl.size_label if dl else "")
+        cand = CompucaliServerCandidate(
+            index=0,
+            kind="magnet",
+            provider="magnet",
+            label="Magnet (Torrent)",
+            url=u,
+            height=h,
+            size_bytes=sz_b,
+            size_label=sz_l,
+            lang=str(dl.lang if dl else ""),
+            quality=str(dl.quality if dl else ""),
+            matches_height=_is_match(h, False),
+            button_label=_fmt_btn("magnet", "Magnet", h, sz_l, sz_b),
+        )
+        raw_entries.append(((hb, hs, 2, pos), cand))
+
+    raw_entries.sort(key=lambda item: item[0])
+    out: list[CompucaliServerCandidate] = []
+    for idx, (_, cand) in enumerate(raw_entries):
+        cand.index = idx
+        out.append(cand)
+    return out
 
 
 @dataclass(slots=True)

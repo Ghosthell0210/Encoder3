@@ -12,6 +12,7 @@ import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -58,6 +59,34 @@ def _env_bool(name: str, default: bool) -> bool:
     if raw in {"0", "false", "no", "off"}:
         return False
     return default
+
+
+def normalize_public_base_url(raw: str) -> str:
+    """Valida y normaliza la URL pública HTTP/HTTPS para enlaces directos del servidor."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("La URL pública no debe contener espacios ni saltos de línea.")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("La URL debe empezar por http:// o https:// e incluir dominio o IP.")
+    return f"{parsed.scheme.lower()}://{parsed.netloc}{parsed.path.rstrip('/')}".rstrip("/")
+
+
+def resolve_direct_link_port() -> tuple[int, str]:
+    """Resuelve el puerto HTTP del servidor priorizando env explícito y SERVER_PORT de Pelican."""
+    for env_key in ("DIRECT_LINK_PORT", "SERVER_PORT", "PORT"):
+        raw = os.getenv(env_key, "").strip()
+        if not raw or raw.lower() == "auto":
+            continue
+        try:
+            port_val = int(raw)
+        except ValueError:
+            continue
+        if 1 <= port_val <= 65535:
+            return port_val, env_key
+    return 8080, "default"
 
 
 def _read_text_safe(path: str) -> str | None:
@@ -236,6 +265,8 @@ class BotConfig:
     public_download_base_url: str = ""
     direct_link_host: str = "0.0.0.0"
     direct_link_port: int = 8080
+    direct_link_port_source: str = "default"
+    direct_link_enabled: bool = True
     direct_link_ttl_hours: int = 6
 
     base_dir: Path = Path(__file__).resolve().parent
@@ -338,6 +369,13 @@ class BotConfig:
         # Ejecución estrictamente secuencial (1 trabajo a la vez) para evitar ráfagas paralelas.
         max_concurrent = 1
 
+        try:
+            public_base_url = normalize_public_base_url(_env_str("PUBLIC_DOWNLOAD_BASE_URL"))
+        except ValueError:
+            public_base_url = ""
+        dl_port, dl_port_source = resolve_direct_link_port()
+        dl_enabled = _env_bool("DIRECT_LINK_ENABLED", True)
+
         return cls(
             api_id=api_id,
             api_hash=api_hash,
@@ -360,9 +398,11 @@ class BotConfig:
             default_access_mode=access_mode,
             large_file_uploader=uploader,
             gofile_token=_env_str("GOFILE_TOKEN"),
-            public_download_base_url=_env_str("PUBLIC_DOWNLOAD_BASE_URL").rstrip("/"),
+            public_download_base_url=public_base_url,
             direct_link_host=_env_str("DIRECT_LINK_HOST", "0.0.0.0"),
-            direct_link_port=_env_int("DIRECT_LINK_PORT", 8080),
+            direct_link_port=dl_port,
+            direct_link_port_source=dl_port_source,
+            direct_link_enabled=dl_enabled,
             direct_link_ttl_hours=max(1, _env_int("DIRECT_LINK_TTL_HOURS", 6)),
             base_dir=base_dir,
             bin_dir=bin_dir,

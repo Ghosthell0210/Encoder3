@@ -15,7 +15,7 @@ from hydrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 if TYPE_CHECKING:
     from core.animeyt import AnimeYTSearchResult
     from core.archive_tools import WorkspaceEntry
-    from core.compucalitv import CompucaliSearchResult
+    from core.compucalitv import CompucaliSearchResult, CompucaliServerCandidate
     from core.database import WatchedChannelRecord
     from core.ffmpeg_engine import CompressionOptions
     from core.host_extractors import HostFolder
@@ -496,6 +496,83 @@ def build_url_quality_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
+_SERVER_PROVIDER_NAMES: dict[str, str] = {
+    "": "Auto",
+    "auto": "Auto",
+    "pixeldrain": "Pixeldrain",
+    "gofile": "GoFile",
+    "mediafire": "MediaFire",
+    "mega": "Mega",
+    "buzzheavier": "Buzzheavier",
+    "1fichier": "1Fichier",
+    "transferit": "Transfer.it",
+    "megaup": "MegaUp",
+    "embed": "Embeds",
+    "magnet": "Magnet",
+}
+
+
+def format_server_provider_label(provider: str) -> str:
+    p = (provider or "").strip().lower()
+    return _SERVER_PROVIDER_NAMES.get(p, p.capitalize() if p else "Auto")
+
+
+def build_server_select_keyboard(
+    job_id: str,
+    candidates: list[CompucaliServerCandidate],
+    *,
+    selected_height: int | None = None,
+    max_buttons: int = 12,
+) -> InlineKeyboardMarkup:
+    """Construye el teclado de selección de servidor (Paso 2 tras elegir calidad)."""
+    res_tag = f" ({selected_height}p)" if selected_height and selected_height > 0 else ""
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(f"⚡ Auto · Mejor servidor{res_tag}", callback_data=f"srv:auto:{job_id}")]
+    ]
+    shown = 0
+    for idx, cand in enumerate(candidates):
+        if shown >= max_buttons:
+            break
+        lbl = str(getattr(cand, "button_label", "") or getattr(cand, "label", "") or f"Servidor {idx + 1}")[:48]
+        rows.append([InlineKeyboardButton(lbl, callback_data=f"srv:pick:{job_id}:{idx}")])
+        shown += 1
+
+    rows.append(
+        [
+            InlineKeyboardButton("⬅️ Cambiar calidad", callback_data=f"srv:back:{job_id}"),
+            InlineKeyboardButton("❌ Cancelar", callback_data=f"srv:cancel:{job_id}"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def build_secondary_server_retry_keyboard(
+    retry_token: str,
+    candidates: list[CompucaliServerCandidate],
+    *,
+    selected_height: int | None = None,
+    max_buttons: int = 10,
+) -> InlineKeyboardMarkup:
+    """Teclado de respaldo tras fallo para reintentar al instante en otro servidor."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if len(candidates) > 1:
+        res_tag = f" ({selected_height}p)" if selected_height and selected_height > 0 else ""
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"⚡ Probar auto restantes{res_tag}",
+                    callback_data=f"srvr:auto:{retry_token}",
+                )
+            ]
+        )
+    for idx, cand in enumerate(candidates[:max_buttons]):
+        lbl = str(getattr(cand, "button_label", "") or getattr(cand, "label", "") or f"Servidor {idx + 1}")[:48]
+        rows.append([InlineKeyboardButton(f"🔁 {lbl}", callback_data=f"srvr:pick:{retry_token}:{idx}")])
+
+    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"srvr:cancel:{retry_token}")])
+    return InlineKeyboardMarkup(rows)
+
+
 def build_sniffer_chapters_keyboard(
     job_id: str,
     chapters: list[DetectedChapter],
@@ -543,6 +620,8 @@ def build_series_seasons_keyboard(
     defer_upload: bool = False,
     can_watch: bool = True,
     save_to_server: bool = False,
+    preferred_provider: str = "",
+    show_provider_toggle: bool = False,
 ) -> InlineKeyboardMarkup:
     res_lbl = format_series_res_label(max_height, short=False)
     res_short = format_series_res_label(max_height, short=True)
@@ -578,6 +657,9 @@ def build_series_seasons_keyboard(
             InlineKeyboardButton(f"Destino: {dest_lbl}", callback_data=f"ser:dest:{job_id}"),
         ]
     )
+    if show_provider_toggle:
+        prov_lbl = format_server_provider_label(preferred_provider)
+        rows.append([InlineKeyboardButton(f"🔌 Servidor: {prov_lbl}", callback_data=f"ser:srv:{job_id}")])
 
     chunk: list[InlineKeyboardButton] = []
     for sea in catalog.seasons[:20]:
@@ -622,6 +704,8 @@ def build_series_episodes_keyboard(
     selected_indices: set[int] | None = None,
     defer_upload: bool = False,
     save_to_server: bool = False,
+    preferred_provider: str = "",
+    show_provider_toggle: bool = False,
 ) -> InlineKeyboardMarkup:
     eps = season.episodes
     total = len(eps)
@@ -666,6 +750,18 @@ def build_series_episodes_keyboard(
                 callback_data=f"ser:dest:{job_id}:{season.season_number}:{page}",
             ),
         ],
+    ]
+    if show_provider_toggle:
+        prov_lbl = format_server_provider_label(preferred_provider)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"🔌 Servidor: {prov_lbl}",
+                    callback_data=f"ser:srv:{job_id}:{season.season_number}:{page}",
+                )
+            ]
+        )
+    rows.append(
         [
             InlineKeyboardButton(
                 msel_lbl,
@@ -675,8 +771,8 @@ def build_series_episodes_keyboard(
                 "⌨️ Escribir ej. 1,3,7,9",
                 callback_data=f"ser:txt:{job_id}:{season.season_number}:{page}",
             ),
-        ],
-    ]
+        ]
+    )
 
     chunk: list[InlineKeyboardButton] = []
     for offset, ep in enumerate(slice_eps):
@@ -832,13 +928,95 @@ def build_channels_keyboard(channels: list[WatchedChannelRecord]) -> InlineKeybo
     return InlineKeyboardMarkup(rows)
 
 
-def build_ls_keyboard(entries: list[WorkspaceEntry], rel_path: str) -> InlineKeyboardMarkup:
+def _is_telegram_button_url(url: str) -> bool:
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return False
+    low = u.lower()
+    if "://localhost" in low or "://127.0.0.1" in low or "://0.0.0.0" in low:
+        return False
+    return True
+
+
+def build_workspace_saved_keyboard(
+    token: str,
+    stream_url: str = "",
+    download_url: str = "",
+    is_video: bool = True,
+    include_ls_btn: bool = True,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    url_row: list[InlineKeyboardButton] = []
+    if _is_telegram_button_url(stream_url):
+        url_row.append(
+            InlineKeyboardButton(
+                "🌐 Ver / Abrir" if is_video else "📥 Descargar",
+                url=stream_url,
+            )
+        )
+    if is_video and _is_telegram_button_url(download_url) and download_url != stream_url:
+        url_row.append(InlineKeyboardButton("📥 Descargar", url=download_url))
+    if url_row:
+        rows.append(url_row)
+
+    act_row: list[InlineKeyboardButton] = []
+    if token:
+        act_row.append(InlineKeyboardButton("🗑️ Borrar ahora", callback_data=f"ls:tokdel:{token}"))
+    if include_ls_btn:
+        act_row.append(InlineKeyboardButton("📁 Abrir /ls", callback_data="ls:open:"))
+    if act_row:
+        rows.append(act_row)
+    return InlineKeyboardMarkup(rows)
+
+
+def format_workspace_saved_card(
+    filename: str,
+    size_bytes: int,
+    stream_url: str = "",
+    download_url: str = "",
+    ttl_hours: float = 48.0,
+    port: int = 8080,
+    is_video: bool = True,
+    title_prefix: str = "💾 **Guardado en Servidor (`/ls`)**",
+) -> str:
+    hrs = max(1, int(round(ttl_hours)))
+    lines = [
+        title_prefix,
+        f"`{DIVIDER}`",
+        f"├ **Archivo:** `{safe_code(filename, 64)}`",
+        f"├ **Tamaño:** `{human_size(size_bytes)}`",
+        f"├ **Retención:** `{hrs} horas` *(o borra al instante con 🗑️)*",
+    ]
+    if stream_url:
+        if is_video:
+            lines.append(f"├ 🌐 **Ver / Stream:** {stream_url}")
+            if download_url and download_url != stream_url:
+                lines.append(f"├ 📥 **Descarga directa:** {download_url}")
+        else:
+            dl_target = download_url or stream_url
+            lines.append(f"├ 📥 **Enlace directo:** {dl_target}")
+        lines.append("└ Abre el enlace al instante o gestionalo desde `/ls`.")
+    else:
+        lines.append(
+            f"├ ⚠️ **Enlace HTTP sin URL pública:** el servidor escucha en puerto `{port}`, "
+            "pero aún falta fijar su dirección pública."
+        )
+        lines.append("└ El dueño puede activar enlaces al vuelo con `/seturl https://IP_O_DOMINIO:PUERTO`.")
+    return "\n".join(lines)
+
+
+def build_ls_keyboard(
+    entries: list[WorkspaceEntry],
+    rel_path: str,
+    *,
+    show_link_btn: bool = True,
+) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if rel_path:
         parent = str(rel_path).rsplit("/", 1)[0] if "/" in rel_path else ""
         rows.append([InlineKeyboardButton("⬆️ Subir nivel", callback_data=f"ls:open:{parent}")])
 
-    for idx, entry in enumerate(entries[:18]):
+    for idx, entry in enumerate(entries[:16]):
         rem_sec = int(getattr(entry, "ttl_remaining_sec", 0) or 0)
         ttl_tag = f"·⏳{max(1, (rem_sec + 3599) // 3600)}h" if rem_sec > 0 else ""
         if entry.is_dir:
@@ -848,39 +1026,42 @@ def build_ls_keyboard(entries: list[WorkspaceEntry], rel_path: str) -> InlineKey
                 ]
             )
         elif entry.is_archive:
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        f"🗜️ {entry.name[:22]} ({human_size(entry.size)}{ttl_tag})",
-                        callback_data=f"ls:extract:{idx}",
-                    ),
-                    InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"),
-                ]
-            )
+            row = [
+                InlineKeyboardButton(
+                    f"🗜️ {entry.name[:20]} ({human_size(entry.size)}{ttl_tag})",
+                    callback_data=f"ls:extract:{idx}",
+                ),
+            ]
+            if show_link_btn:
+                row.append(InlineKeyboardButton("🔗 Link", callback_data=f"ls:link:{idx}"))
+            row.append(InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"))
+            rows.append(row)
         elif entry.is_video:
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        f"🎬 Comprimir {entry.name[:16]}",
-                        callback_data=f"ls:comp:{idx}",
-                    ),
-                    InlineKeyboardButton(
-                        f"📤 Enviar ({human_size(entry.size)}{ttl_tag})",
-                        callback_data=f"ls:send:{idx}",
-                    ),
-                    InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"),
-                ]
-            )
+            row = [
+                InlineKeyboardButton(
+                    f"🎬 {entry.name[:14]}",
+                    callback_data=f"ls:comp:{idx}",
+                ),
+                InlineKeyboardButton(
+                    f"📤 Enviar ({human_size(entry.size)}{ttl_tag})",
+                    callback_data=f"ls:send:{idx}",
+                ),
+            ]
+            if show_link_btn:
+                row.append(InlineKeyboardButton("🔗 Link", callback_data=f"ls:link:{idx}"))
+            row.append(InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"))
+            rows.append(row)
         else:
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        f"📄 Enviar {entry.name[:20]} ({human_size(entry.size)}{ttl_tag})",
-                        callback_data=f"ls:send:{idx}",
-                    ),
-                    InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"),
-                ]
-            )
+            row = [
+                InlineKeyboardButton(
+                    f"📄 {entry.name[:18]} ({human_size(entry.size)}{ttl_tag})",
+                    callback_data=f"ls:send:{idx}",
+                ),
+            ]
+            if show_link_btn:
+                row.append(InlineKeyboardButton("🔗 Link", callback_data=f"ls:link:{idx}"))
+            row.append(InlineKeyboardButton("🗑️", callback_data=f"ls:del:{idx}"))
+            rows.append(row)
 
     rows.append([InlineKeyboardButton("🔄 Refrescar /ls", callback_data=f"ls:open:{rel_path}")])
     return InlineKeyboardMarkup(rows)

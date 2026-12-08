@@ -157,6 +157,7 @@ OWNER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("deluser", "Quitar usuario de la lista blanca"),
     BotCommand("purge", "Limpiar archivos y enlaces temporales"),
     BotCommand("cancelall", "Cancelar todos los trabajos activos/en cola"),
+    BotCommand("seturl", "Configurar o probar URL pública de enlaces /ls"),
     BotCommand("login", "Vincular cuenta Telegram (Premium 4 GB)"),
     BotCommand("logout", "Desconectar cuenta Telegram vinculada"),
     BotCommand("setdump", "Configurar canal puente para 2–4 GB"),
@@ -307,6 +308,12 @@ async def main() -> None:
             logger.warning("Configuración de proxies web ignorada (%s).", exc)
 
     direct_store = DirectLinkStore(config)
+    saved_public_url = await db.get_setting("public_download_base_url", "")
+    if saved_public_url.strip():
+        try:
+            direct_store.set_public_base_url(saved_public_url)
+        except ValueError as exc:
+            logger.warning("URL pública guardada ignorada (%s).", exc)
     user_session = UserSessionManager(config)
 
     saved_session = config.user_session_string or await db.get_setting("user_session_string", "")
@@ -377,8 +384,17 @@ async def main() -> None:
         module_auditor=module_auditor,
         self_healer=self_healer,
         on_restart_requested=_request_clean_restart,
+        direct_store=direct_store,
     )
-    register_user_handlers(app, config, db, queue_mgr, user_session, live_monitor=live_monitor)
+    register_user_handlers(
+        app,
+        config,
+        db,
+        queue_mgr,
+        user_session,
+        live_monitor=live_monitor,
+        direct_store=direct_store,
+    )
     register_site_handler(SeriesDonghuaHandler())
     register_site_handler(XiansearHandler())
     register_site_handler(CompucaliTVHandler())

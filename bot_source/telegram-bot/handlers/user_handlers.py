@@ -35,6 +35,7 @@ try:
         fetch_compucalitv_ranking,
         is_compucalitv_series_url,
         is_compucalitv_url,
+        list_compucalitv_server_candidates,
         parse_compucalitv_catalog_route,
         parse_compucalitv_url,
         search_compucalitv,
@@ -44,6 +45,7 @@ except ImportError:
     fetch_compucalitv_post = None  # type: ignore
     fetch_compucalitv_estrenos = None  # type: ignore
     fetch_compucalitv_ranking = None  # type: ignore
+    list_compucalitv_server_candidates = None  # type: ignore
     search_compucalitv = None  # type: ignore
     def is_compucalitv_url(url: str) -> bool:  # type: ignore
         return False
@@ -107,12 +109,16 @@ from core.ui_helpers import (
     build_main_menu_keyboard,
     build_series_episodes_keyboard,
     build_series_seasons_keyboard,
+    build_server_select_keyboard,
     build_sniffer_chapters_keyboard,
     build_unified_search_keyboard,
     build_url_quality_keyboard,
+    build_workspace_saved_keyboard,
     format_compucali_ficha_caption,
     format_parts_mode_label,
     format_series_res_label,
+    format_server_provider_label,
+    format_workspace_saved_card,
     human_duration,
     human_size,
     safe_code,
@@ -121,6 +127,7 @@ from core.ui_helpers import (
     safe_reply_text,
     safe_send_photo_card,
 )
+from core.archive_tools import DEFAULT_WORKSPACE_TTL_HOURS, is_video_file, load_workspace_ttl
 from core.unified_search import UnifiedSearchItem, search_unified
 from core.uploader import UrlProbeResult, download_from_url, is_non_video_file, probe_url_info
 from core.user_session import UserSessionManager
@@ -142,6 +149,7 @@ def register_user_handlers(
     queue_mgr: QueueManager,
     user_session: UserSessionManager,
     live_monitor: LiveChannelMonitor | None = None,
+    direct_store: Any | None = None,
 ) -> None:
     """Registra comandos de usuario, callbacks interactivos y recepción de multimedia/enlaces."""
 
@@ -1067,6 +1075,15 @@ def register_user_handlers(
         ov_raw = str(ctx.get("overview") or getattr(catalog, "overview", "") or "").replace("`", "'").strip()
         ov_line = f"├ **Sinopsis:** _{ov_raw[:150]}{'...' if len(ov_raw) > 150 else ''}_\n" if ov_raw else ""
 
+        source_site = str(ctx.get("source_site") or "").lower()
+        show_srv = source_site == "compucalitv"
+        pref_prov = str(ctx.get("preferred_provider") or "")
+        prov_line = (
+            f"├ **Servidor preferido:** `{format_server_provider_label(pref_prov)}`\n"
+            if show_srv
+            else ""
+        )
+
         txt = (
             f"📺 **Serie Detectada**\n"
             f"`{DIVIDER}`\n"
@@ -1079,6 +1096,7 @@ def register_user_handlers(
             f"├ **Capítulos:** `{catalog.total_episodes}` · **Descarga:** `{res_lbl}`\n"
             f"{avail_line}"
             f"{weight_line}"
+            f"{prov_line}"
             f"├ **Entrega:** `{batch_line}`\n"
             f"├ **Destino:** `{dest_line}`\n"
             f"{ov_line}"
@@ -1091,6 +1109,8 @@ def register_user_handlers(
             action_kind=cur_action,
             defer_upload=defer_upload,
             save_to_server=save_to_server,
+            preferred_provider=pref_prov,
+            show_provider_toggle=show_srv,
         )
         return txt, kb
 
@@ -1116,6 +1136,14 @@ def register_user_handlers(
         mode_lbl = "Comprimir" if cur_action == "compress" else "Leech (Sin recodificar)"
         batch_lbl = "Esperar lote → Subir en orden" if defer_upload else "Subir al instante"
         dest_lbl = "Servidor (/ls · 48h)" if save_to_server else "Telegram"
+        source_site = str(ctx.get("source_site") or "").lower()
+        show_srv = source_site == "compucalitv"
+        pref_prov = str(ctx.get("preferred_provider") or "")
+        prov_line = (
+            f"├ **Servidor:** `{format_server_provider_label(pref_prov)}`\n"
+            if show_srv
+            else ""
+        )
         sel_summary = ""
         if sel_indices:
             tags = ", ".join(season.episodes[i].episode_label for i in sorted(sel_indices)[:12])
@@ -1129,6 +1157,7 @@ def register_user_handlers(
             f"├ **Capítulos disponibles:** `{len(season.episodes)}`\n"
             f"{sel_summary}"
             f"├ **Resolución:** `{res_lbl}` · **Modo:** `{mode_lbl}`\n"
+            f"{prov_line}"
             f"├ **Entrega:** `{batch_lbl}` · **Destino:** `{dest_lbl}`\n"
             f"└ **Formato:** `{safe_code(fmt_sample, 54)}`"
         )
@@ -1142,6 +1171,8 @@ def register_user_handlers(
             selected_indices=sel_indices,
             defer_upload=defer_upload,
             save_to_server=save_to_server,
+            preferred_provider=pref_prov,
+            show_provider_toggle=show_srv,
         )
         return txt, kb
 
@@ -1178,6 +1209,7 @@ def register_user_handlers(
         year = str(ctx.get("year") or "")
         rating = str(ctx.get("rating") or "")
         source_site = str(ctx.get("source_site") or "")
+        pref_provider = str(ctx.get("preferred_provider") or "")
         for idx, ep in enumerate(episodes):
             sub_id = secrets.token_hex(4)
             target_name = ep.formatted_filename("mp4")
@@ -1206,6 +1238,7 @@ def register_user_handlers(
                     download_cookies=list(catalog.cookies),
                     action_kind=cur_action,
                     save_to_server=save_to_server,
+                    preferred_provider=pref_provider,
                     dedup_key=make_canonical_item_key(ep.url),
                     batch_id=batch_id,
                     batch_index=idx,
@@ -1280,6 +1313,7 @@ def register_user_handlers(
             "selected_by_season": {},
             "defer_upload": False,
             "save_to_server": False,
+            "preferred_provider": "",
             "poster_url": poster_url,
             "overview": overview,
             "year": year,
@@ -1542,10 +1576,10 @@ def register_user_handlers(
                 else "🔎 **Analizando enlace...**",
             )
 
+        ccv_post = None
         if is_compucalitv_url(url) and fetch_compucalitv_post is not None:
             pt_ccv, _ = parse_compucalitv_url(url)
             if pt_ccv not in {"movies", "episodes"}:
-                ccv_post = None
                 with contextlib.suppress(Exception):
                     ccv_post = await fetch_compucalitv_post(url)
                 if ccv_post is not None:
@@ -1566,8 +1600,6 @@ def register_user_handlers(
                     if not meta_hint.get("servers") and getattr(ccv_post, "servers", None):
                         meta_hint["servers"] = list(ccv_post.servers)
                     meta_hint.setdefault("source_site", "compucalitv")
-        else:
-            ccv_post = None
 
         if likely_series:
             with contextlib.suppress(Exception):
@@ -1800,6 +1832,12 @@ def register_user_handlers(
         langs_val = list(getattr(probe, "languages", None) or meta_hint.get("languages") or [])
         servers_val = list(getattr(probe, "servers", None) or meta_hint.get("servers") or [])
 
+        resolved_ccv_post = getattr(probe, "ccv_post", None) or ccv_post
+        resolved_srv_cands = list(getattr(probe, "server_candidates", None) or [])
+        if not resolved_srv_cands and resolved_ccv_post is not None and list_compucalitv_server_candidates is not None:
+            with contextlib.suppress(Exception):
+                resolved_srv_cands = list_compucalitv_server_candidates(resolved_ccv_post)
+
         pending_urls[job_id] = {
             "user_id": user_id,
             "user_label": user_label,
@@ -1818,6 +1856,9 @@ def register_user_handlers(
             "chapters": chapters,
             "audio_tracks": audio_tracks,
             "audio_lang": default_audio_lang,
+            "qualities": list(probe.qualities),
+            "ccv_post": resolved_ccv_post,
+            "server_candidates": resolved_srv_cands,
             "options": opts,
             "save_to_server": False,
             "dedup_key": make_canonical_item_key(url, probe.media_id, probe.extractor_key),
@@ -1834,13 +1875,17 @@ def register_user_handlers(
 
         if is_non_video:
             size_only_txt = human_size(probe.direct_size) if probe.direct_size > 0 else "N/D"
-            await safe_edit_panel(
-                wait,
+            nv_text = (
                 f"📦 **Archivo Detectado**\n"
                 f"`{DIVIDER}`\n"
                 f"├ **Archivo:** `{safe_code(resolved_fname, 64, fallback='archivo')}`\n"
                 f"├ **Peso:** `{size_only_txt}` · **Envío:** `Documento`\n"
-                f"└ **Confirma la descarga directa (Leech) o guárdalo en `/ls`:**",
+                f"└ **Confirma la descarga directa (Leech) o guárdalo en `/ls`:**"
+            )
+            pending_urls[job_id]["card_text"] = nv_text
+            await safe_edit_panel(
+                wait,
+                nv_text,
                 reply_markup=build_url_quality_keyboard(
                     job_id,
                     [],
@@ -1908,6 +1953,7 @@ def register_user_handlers(
                 f"{audio_line}"
                 f"└ **Elige calidad y acción:**"
             )
+        pending_urls[job_id]["card_text"] = card_text
 
         if poster_val and hasattr(anchor_msg, "reply_photo"):
             await safe_send_photo_card(
@@ -2769,9 +2815,225 @@ def register_user_handlers(
             await query.answer("Guardar en Servidor (/ls · 48h)" if new_dest else "Enviar resultado a Telegram")
             return
 
+        async def _enqueue_url_job_from_ctx(
+            q_obj: CallbackQuery,
+            ctx_obj: dict[str, Any],
+            jid: str,
+            *,
+            action_str: str,
+            max_h: int | None,
+            preferred_source_url: str = "",
+            preferred_source_label: str = "",
+            preferred_provider: str = "",
+            excluded_source_urls: list[str] | None = None,
+            strict_resolution: bool = True,
+        ) -> None:
+            pending_urls.pop(jid, None)
+            save_to_server = (action_str == "save") or bool(ctx_obj.get("save_to_server"))
+            is_non_video = bool(
+                ctx_obj.get("is_non_video")
+                or is_non_video_file(ctx_obj.get("filename") or ctx_obj.get("title", ""), ctx_obj.get("url", ""))
+            )
+            is_live = bool(ctx_obj["is_live"]) and not is_non_video
+            akind: ActionKind = (
+                "leech"
+                if (is_non_video or action_str == "save")
+                else (
+                    ("record_live_compress" if action_str == "comp" else "record_live_raw")
+                    if is_live
+                    else ("compress" if action_str == "comp" else "leech")
+                )
+            )
+            raw_name = str(ctx_obj.get("filename") or ctx_obj.get("title") or ("archivo" if is_non_video else "video"))
+            norm_raw_name = raw_name.replace(": ", " - ").replace(":", " -")
+            safe_title = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in norm_raw_name).strip(" .") or (
+                "archivo" if is_non_video else "video"
+            )
+            base_opts: CompressionOptions = ctx_obj["options"]
+            job_opts = CompressionOptions.from_saved_dict(
+                base_opts.to_dict(),
+                watermark_text=base_opts.watermark_text,
+                watermark_pos=base_opts.watermark_pos,
+                send_as_document=True if is_non_video else base_opts.send_as_document,
+            )
+            selected_alang = "" if is_non_video else str(ctx_obj.get("audio_lang") or "")
+            if selected_alang:
+                job_opts.preferred_audio_lang = selected_alang
+            direct_vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v"}
+            safe_ext = Path(safe_title).suffix.lower()
+            is_curated_site = str(ctx_obj.get("extractor_key") or "").lower() in {"compucalitv", "animeyt"}
+            preserve_name = is_non_video or is_curated_site
+            if is_non_video:
+                max_h = None
+                job_filename = safe_title[:120]
+            elif action_str == "raw" and ctx_obj.get("is_direct_file") and safe_ext in direct_vid_exts:
+                job_filename = safe_title[:120]
+                preserve_name = True
+            else:
+                base_stem = Path(safe_title).stem if safe_ext in direct_vid_exts else safe_title
+                max_stem_len = 110 if is_curated_site else 64
+                job_filename = f"{(base_stem or safe_title)[:max_stem_len]}.mp4"
+            job_source_url = ctx_obj["url"]
+            if ctx_obj.get("extractor_key") == "gofile" and "/d/" in str(ctx_obj.get("page_url") or "").lower():
+                job_source_url = str(ctx_obj["page_url"])
+
+            is_photo_card = bool(getattr(q_obj.message, "photo", None) or getattr(q_obj.message, "caption", None))
+            clean_title_lbl = safe_code(job_filename if is_non_video else safe_title, 44, fallback="archivo")
+            audio_tag = f" · 🔊 {selected_alang}" if selected_alang else ""
+            doc_tag = " (Documento)" if is_non_video else ""
+            dest_tag = " · 💾 /ls (48h)" if save_to_server else ""
+            srv_tag = f" · 🌐 {safe_code(preferred_source_label, 24)}" if preferred_source_label else ""
+            if is_photo_card:
+                with contextlib.suppress(Exception):
+                    await q_obj.message.edit_reply_markup(None)
+                status_target = await safe_reply_text(
+                    q_obj.message,
+                    f"⏳ **Encolando...** · `{clean_title_lbl}`{srv_tag}{dest_tag}",
+                )
+            else:
+                status_target = q_obj.message
+
+            job = CompressionJob(
+                job_id=jid,
+                user_id=ctx_obj["user_id"],
+                user_label=ctx_obj["user_label"],
+                chat_id=ctx_obj["chat_id"],
+                status_message=status_target,
+                filename=job_filename,
+                preserve_filename=preserve_name,
+                options=job_opts,
+                source_url=job_source_url,
+                download_max_height=max_h,
+                download_headers=ctx_obj.get("headers") or {},
+                download_cookies=ctx_obj.get("cookies") or [],
+                download_audio_lang=selected_alang,
+                action_kind=akind,
+                save_to_server=save_to_server,
+                try_dvr=is_live,
+                dedup_key=ctx_obj["dedup_key"],
+                poster_url=str(ctx_obj.get("poster_url") or ""),
+                media_meta={
+                    "title": str(ctx_obj.get("title") or safe_title),
+                    "year": str(ctx_obj.get("year") or ""),
+                    "rating": str(ctx_obj.get("rating") or ""),
+                    "overview": str(ctx_obj.get("overview") or ""),
+                    "audio_lang": selected_alang,
+                    "source_site": str(ctx_obj.get("source_site") or ctx_obj.get("extractor_key") or ""),
+                },
+                preferred_source_url=preferred_source_url,
+                preferred_source_label=preferred_source_label,
+                preferred_provider=preferred_provider,
+                excluded_source_urls=list(excluded_source_urls or []),
+                strict_resolution=strict_resolution,
+            )
+            pos = await queue_mgr.enqueue(job)
+            await safe_edit_text(
+                status_target,
+                f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}` (`{max_h}p`{audio_tag}){srv_tag}{dest_tag}"
+                if max_h
+                else f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}`{doc_tag}{audio_tag}{srv_tag}{dest_tag}",
+            )
+            await q_obj.answer("Enlace añadido a la cola.")
+
         max_h = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() and int(parts[3]) > 0 else None
+        ccv_post_ctx = ctx.get("ccv_post")
+        base_cands = list(ctx.get("server_candidates") or [])
+        if action in {"comp", "raw", "save"} and (ccv_post_ctx is not None or base_cands):
+            if ccv_post_ctx is not None and list_compucalitv_server_candidates is not None:
+                step2_cands = list_compucalitv_server_candidates(ccv_post_ctx, max_height=max_h)
+            else:
+                step2_cands = list(base_cands)
+            if step2_cands:
+                ctx["chosen_action"] = action
+                ctx["chosen_height"] = max_h
+                ctx["step2_candidates"] = step2_cands
+                act_txt = (
+                    "💾 Guardar en /ls"
+                    if (action == "save" or ctx.get("save_to_server"))
+                    else ("🎬 Comprimir" if action == "comp" else "📥 Leech")
+                )
+                res_txt = f"{max_h}p" if max_h else "Mejor"
+                srv_caption = (
+                    f"🔌 **Selecciona el servidor de descarga**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Título:** `{safe_code(ctx.get('title') or ctx.get('filename'), 52)}`\n"
+                    f"├ **Calidad:** `{res_txt}` · **Acción:** `{act_txt}`\n"
+                    f"├ **Servidores encontrados:** `{len(step2_cands)}`\n"
+                    f"└ Elige **Auto** o un servidor específico (si falla podrás elegir otro al instante):"
+                )
+                await safe_edit_panel(
+                    query.message,
+                    srv_caption,
+                    reply_markup=build_server_select_keyboard(
+                        job_id,
+                        step2_cands,
+                        selected_height=max_h,
+                    ),
+                )
+                await query.answer(f"Elige servidor ({len(step2_cands)} disponibles)")
+                return
+
+        await _enqueue_url_job_from_ctx(query, ctx, job_id, action_str=action, max_h=max_h)
+
+    @app.on_callback_query(filters.regex(r"^srv:"))
+    async def cb_server_select(_client: Client, query: CallbackQuery) -> None:
+        if not await _authorized(query):
+            return
+        parts = (query.data or "").split(":")
+        if len(parts) < 3:
+            return
+        action = parts[1]
+        job_id = parts[2]
+        ctx = pending_urls.get(job_id)
+        if not ctx:
+            await query.answer("Enlace expirado.", show_alert=True)
+            return
+        if action == "cancel":
+            pending_urls.pop(job_id, None)
+            await safe_edit_panel(query.message, "❌ Descarga cancelada.")
+            await query.answer()
+            return
+        if action == "back":
+            card_text = str(ctx.get("card_text") or f"🌐 **{safe_code(ctx.get('title') or 'Enlace', 52)}**\n└ Elige calidad y acción:")
+            back_kb = build_url_quality_keyboard(
+                job_id,
+                list(ctx.get("qualities") or []),
+                has_chapters=bool(ctx.get("chapters")),
+                audio_tracks=ctx.get("audio_tracks") or [],
+                selected_audio_lang=str(ctx.get("audio_lang") or ""),
+                is_non_video=bool(ctx.get("is_non_video")),
+                split_parts_mb=getattr(ctx["options"], "split_parts_mb", 0),
+                save_to_server=bool(ctx.get("save_to_server")),
+                show_save_option=True,
+            )
+            await safe_edit_panel(query.message, card_text, reply_markup=back_kb)
+            await query.answer("Elige otra calidad.")
+            return
+
+        chosen_action = str(ctx.get("chosen_action") or "raw")
+        chosen_h = ctx.get("chosen_height")
+        cands = list(ctx.get("step2_candidates") or ctx.get("server_candidates") or [])
+        pref_url = ""
+        pref_lbl = ""
+        pref_prov = ""
+        eff_h = chosen_h
+        if action == "pick":
+            idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else -1
+            if idx < 0 or idx >= len(cands):
+                await query.answer("Servidor no disponible.", show_alert=True)
+                return
+            cand = cands[idx]
+            pref_url = str(getattr(cand, "url", "") or "")
+            pref_lbl = str(getattr(cand, "label", "") or "")
+            pref_prov = str(getattr(cand, "provider", "") or "")
+            cand_h = int(getattr(cand, "height", 0) or 0)
+            if cand_h > 0:
+                eff_h = cand_h
+        elif action != "auto":
+            return
+
         pending_urls.pop(job_id, None)
-        save_to_server = (action == "save") or bool(ctx.get("save_to_server"))
+        save_to_server = (chosen_action == "save") or bool(ctx.get("save_to_server"))
         is_non_video = bool(
             ctx.get("is_non_video")
             or is_non_video_file(ctx.get("filename") or ctx.get("title", ""), ctx.get("url", ""))
@@ -2779,11 +3041,11 @@ def register_user_handlers(
         is_live = bool(ctx["is_live"]) and not is_non_video
         akind: ActionKind = (
             "leech"
-            if (is_non_video or action == "save")
+            if (is_non_video or chosen_action == "save")
             else (
-                ("record_live_compress" if action == "comp" else "record_live_raw")
+                ("record_live_compress" if chosen_action == "comp" else "record_live_raw")
                 if is_live
-                else ("compress" if action == "comp" else "leech")
+                else ("compress" if chosen_action == "comp" else "leech")
             )
         )
         raw_name = str(ctx.get("filename") or ctx.get("title") or ("archivo" if is_non_video else "video"))
@@ -2806,30 +3068,28 @@ def register_user_handlers(
         is_curated_site = str(ctx.get("extractor_key") or "").lower() in {"compucalitv", "animeyt"}
         preserve_name = is_non_video or is_curated_site
         if is_non_video:
-            max_h = None
+            eff_h = None
             job_filename = safe_title[:120]
-        elif action == "raw" and ctx.get("is_direct_file") and safe_ext in direct_vid_exts:
+        elif chosen_action == "raw" and ctx.get("is_direct_file") and safe_ext in direct_vid_exts:
             job_filename = safe_title[:120]
             preserve_name = True
         else:
             base_stem = Path(safe_title).stem if safe_ext in direct_vid_exts else safe_title
             max_stem_len = 110 if is_curated_site else 64
             job_filename = f"{(base_stem or safe_title)[:max_stem_len]}.mp4"
-        job_source_url = ctx["url"]
-        if ctx.get("extractor_key") == "gofile" and "/d/" in str(ctx.get("page_url") or "").lower():
-            job_source_url = str(ctx["page_url"])
 
         is_photo_card = bool(getattr(query.message, "photo", None) or getattr(query.message, "caption", None))
         clean_title_lbl = safe_code(job_filename if is_non_video else safe_title, 44, fallback="archivo")
         audio_tag = f" · 🔊 {selected_alang}" if selected_alang else ""
         doc_tag = " (Documento)" if is_non_video else ""
         dest_tag = " · 💾 /ls (48h)" if save_to_server else ""
+        srv_tag = f" · 🌐 {safe_code(pref_lbl, 24)}" if pref_lbl else " · ⚡ Auto"
         if is_photo_card:
             with contextlib.suppress(Exception):
                 await query.message.edit_reply_markup(None)
             status_target = await safe_reply_text(
                 query.message,
-                f"⏳ **Encolando...** · `{clean_title_lbl}`{dest_tag}",
+                f"⏳ **Encolando...** · `{clean_title_lbl}`{srv_tag}{dest_tag}",
             )
         else:
             status_target = query.message
@@ -2843,8 +3103,8 @@ def register_user_handlers(
             filename=job_filename,
             preserve_filename=preserve_name,
             options=job_opts,
-            source_url=job_source_url,
-            download_max_height=max_h,
+            source_url=ctx["url"],
+            download_max_height=eff_h,
             download_headers=ctx.get("headers") or {},
             download_cookies=ctx.get("cookies") or [],
             download_audio_lang=selected_alang,
@@ -2861,15 +3121,112 @@ def register_user_handlers(
                 "audio_lang": selected_alang,
                 "source_site": str(ctx.get("source_site") or ctx.get("extractor_key") or ""),
             },
+            preferred_source_url=pref_url,
+            preferred_source_label=pref_lbl,
+            preferred_provider=pref_prov,
+            strict_resolution=True,
         )
         pos = await queue_mgr.enqueue(job)
         await safe_edit_text(
             status_target,
-            f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}` (`{max_h}p`{audio_tag}){dest_tag}"
-            if max_h
-            else f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}`{doc_tag}{audio_tag}{dest_tag}",
+            f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}` (`{eff_h}p`{audio_tag}){srv_tag}{dest_tag}"
+            if eff_h
+            else f"⏳ **Encolado (`#{pos}`)** · `{clean_title_lbl}`{doc_tag}{audio_tag}{srv_tag}{dest_tag}",
         )
-        await query.answer("Enlace añadido a la cola.")
+        await query.answer(f"Encolado en {pref_lbl or 'Auto'}.")
+
+    @app.on_callback_query(filters.regex(r"^srvr:"))
+    async def cb_server_retry(_client: Client, query: CallbackQuery) -> None:
+        if not await _authorized(query):
+            return
+        parts = (query.data or "").split(":")
+        if len(parts) < 3:
+            return
+        action = parts[1]
+        retry_token = parts[2]
+        rctx = queue_mgr.pending_retry_jobs.get(retry_token)
+        if not rctx:
+            await query.answer("Este respaldo expiró. Envía el enlace nuevamente.", show_alert=True)
+            return
+        if action == "cancel":
+            queue_mgr.pending_retry_jobs.pop(retry_token, None)
+            with contextlib.suppress(Exception):
+                await query.message.edit_reply_markup(None)
+            await query.answer("Respaldo cerrado.")
+            return
+
+        cands = list(rctx.get("candidates") or [])
+        orig_job: CompressionJob = rctx["job"]
+        tried_urls = list(rctx.get("tried_urls") or [])
+        pref_url = ""
+        pref_lbl = "Auto (restantes)"
+        pref_prov = ""
+        max_h = orig_job.download_max_height
+
+        if action == "pick":
+            idx = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else -1
+            if idx < 0 or idx >= len(cands):
+                await query.answer("Servidor no disponible.", show_alert=True)
+                return
+            cand = cands[idx]
+            pref_url = str(getattr(cand, "url", "") or "")
+            pref_lbl = str(getattr(cand, "label", "") or "Servidor")
+            pref_prov = str(getattr(cand, "provider", "") or "")
+            cand_h = int(getattr(cand, "height", 0) or 0)
+            if cand_h > 0:
+                max_h = cand_h
+        elif action != "auto":
+            return
+
+        queue_mgr.pending_retry_jobs.pop(retry_token, None)
+        with contextlib.suppress(Exception):
+            await query.message.edit_reply_markup(None)
+
+        new_job_id = secrets.token_hex(4)
+        base_opts = orig_job.options
+        new_opts = CompressionOptions.from_saved_dict(
+            base_opts.to_dict(),
+            watermark_text=base_opts.watermark_text,
+            watermark_pos=base_opts.watermark_pos,
+            send_as_document=base_opts.send_as_document,
+        )
+        res_tag = f" (`{max_h}p`)" if max_h else ""
+        status_target = await safe_reply_text(
+            query.message,
+            f"🔁 **Reintentando `{safe_code(orig_job.filename, 44)}`{res_tag}** · 🌐 `{safe_code(pref_lbl, 28)}`...",
+        )
+        new_job = CompressionJob(
+            job_id=new_job_id,
+            user_id=orig_job.user_id,
+            user_label=orig_job.user_label,
+            chat_id=orig_job.chat_id,
+            status_message=status_target,
+            filename=orig_job.filename,
+            preserve_filename=orig_job.preserve_filename,
+            options=new_opts,
+            source_url=orig_job.source_url,
+            download_max_height=max_h,
+            download_headers=dict(orig_job.download_headers or {}),
+            download_cookies=list(orig_job.download_cookies or []),
+            download_audio_lang=orig_job.download_audio_lang,
+            action_kind=orig_job.action_kind,
+            save_to_server=orig_job.save_to_server,
+            try_dvr=orig_job.try_dvr,
+            dedup_key=orig_job.dedup_key,
+            poster_url=orig_job.poster_url,
+            media_meta=dict(orig_job.media_meta or {}),
+            preferred_source_url=pref_url,
+            preferred_source_label=pref_lbl,
+            preferred_provider=pref_prov,
+            excluded_source_urls=tried_urls,
+            strict_resolution=orig_job.strict_resolution,
+        )
+        pos = await queue_mgr.enqueue(new_job)
+        await safe_edit_text(
+            status_target,
+            f"⏳ **Reintento encolado (`#{pos}`)** · `{safe_code(orig_job.filename, 44)}`{res_tag} · 🌐 `{safe_code(pref_lbl, 28)}`",
+        )
+        await query.answer(f"Reintentando en {pref_lbl}")
 
     @app.on_callback_query(filters.regex(r"^chap:"))
     async def cb_chapters(_client: Client, query: CallbackQuery) -> None:
@@ -3139,6 +3496,22 @@ def register_user_handlers(
             )
             return
 
+        if action == "srv":
+            prov_cycle = ("", "pixeldrain", "gofile", "mediafire", "mega", "embed")
+            cur_prov = str(ctx.get("preferred_provider") or "").lower()
+            nxt_idx = (prov_cycle.index(cur_prov) + 1) % len(prov_cycle) if cur_prov in prov_cycle else 0
+            nxt_prov = prov_cycle[nxt_idx]
+            ctx["preferred_provider"] = nxt_prov
+            if len(parts) > 3 and parts[3].isdigit():
+                s_num = int(parts[3])
+                pg = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+                if not await _render_season_view(s_num, pg):
+                    return
+            else:
+                await _render_series_home()
+            await query.answer(f"Servidor preferido: {format_server_provider_label(nxt_prov)}")
+            return
+
         if action == "msel" and len(parts) > 3 and parts[3].isdigit():
             s_num = int(parts[3])
             pg = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
@@ -3271,6 +3644,7 @@ def register_user_handlers(
                 f"⏳ **Encolando** `{safe_code(target_name, 52)}` (`{sub_id}`)...",
             )
             save_to_server = bool(ctx.get("save_to_server"))
+            pref_prov = str(ctx.get("preferred_provider") or "")
             pos = await queue_mgr.enqueue(
                 CompressionJob(
                     job_id=sub_id,
@@ -3287,6 +3661,7 @@ def register_user_handlers(
                     download_cookies=list(catalog.cookies),
                     action_kind=cur_action,
                     save_to_server=save_to_server,
+                    preferred_provider=pref_prov,
                     dedup_key=make_canonical_item_key(ep.url),
                     poster_url=str(ctx.get("poster_url") or ""),
                     media_meta={
@@ -3319,6 +3694,7 @@ def register_user_handlers(
             target_name = cur_ep.formatted_filename("mp4")
             akind: ActionKind = "compress" if action == "cur_comp" else "leech"
             save_to_server = bool(ctx.get("save_to_server"))
+            pref_prov = str(ctx.get("preferred_provider") or "")
             is_photo_card = bool(getattr(query.message, "photo", None) or getattr(query.message, "caption", None))
             dest_tag = " · 💾 /ls (48h)" if save_to_server else ""
             if is_photo_card:
@@ -3346,6 +3722,7 @@ def register_user_handlers(
                     download_cookies=list(catalog.cookies),
                     action_kind=akind,
                     save_to_server=save_to_server,
+                    preferred_provider=pref_prov,
                     dedup_key=make_canonical_item_key(cur_ep.url),
                     poster_url=str(ctx.get("poster_url") or ""),
                     media_meta={
@@ -3402,6 +3779,7 @@ def register_user_handlers(
     @app.on_callback_query(filters.regex(r"^ls:"))
     async def cb_ls(_client: Client, query: CallbackQuery) -> None:
         if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
             return
         parts = (query.data or "").split(":", 2)
         act = parts[1]
@@ -3411,6 +3789,47 @@ def register_user_handlers(
         if act == "open":
             await _show_ls(query.message, uid, rel_path=arg, edit=True)
             await query.answer()
+            return
+
+        if act == "tokdel":
+            token = arg.strip()
+            if direct_store is None or not hasattr(direct_store, "get_workspace_entry_by_token"):
+                await query.answer("Almacén de enlaces no disponible.", show_alert=True)
+                return
+            meta = direct_store.get_workspace_entry_by_token(token)
+            if not meta:
+                await query.answer("El archivo ya fue eliminado o expiró.", show_alert=False)
+                with contextlib.suppress(Exception):
+                    await safe_edit_text(query.message, "🗑️ **Este archivo ya no está en el servidor (`/ls`).**")
+                return
+            owner_meta = int(meta.get("owner_id") or 0)
+            if uid != config.owner_id and owner_meta and uid != owner_meta:
+                await query.answer("Solo quien guardó este archivo o el dueño puede borrarlo.", show_alert=True)
+                return
+            rel = str(meta.get("rel_path") or "")
+            try:
+                target = resolve_workspace_path(config.workspace_dir, rel)
+            except PermissionError:
+                await query.answer("Ruta no permitida.", show_alert=True)
+                return
+            freed = target.stat().st_size if target.is_file() else 0
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            else:
+                target.unlink(missing_ok=True)
+            remove_workspace_ttl(config.data_dir, rel)
+            direct_store.revoke_token(token)
+            direct_store.revoke_workspace_path(rel)
+            freed_txt = f" · Espacio liberado: `{human_size(freed)}`" if freed > 0 else ""
+            await query.answer("Archivo eliminado y link revocado.")
+            with contextlib.suppress(Exception):
+                await safe_edit_text(
+                    query.message,
+                    f"🗑️ **Archivo eliminado del servidor (`/ls`)**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Elemento:** `{safe_code(Path(rel).name or rel, 64)}`\n"
+                    f"└ Enlace HTTP directo desactivado al instante{freed_txt}.",
+                )
             return
 
         rel_path, entries = pending_ls_state.get(
@@ -3426,12 +3845,54 @@ def register_user_handlers(
         entry = entries[idx]
         target = resolve_workspace_path(config.workspace_dir, entry.rel_path)
 
+        if act == "link":
+            if not target.is_file():
+                await query.answer("Solo los archivos individuales tienen enlace directo.", show_alert=True)
+                return
+            if direct_store is None or not hasattr(direct_store, "register_workspace_file"):
+                await query.answer("Servidor HTTP directo no disponible.", show_alert=True)
+                return
+            if not direct_store.get_effective_base_url():
+                await direct_store.auto_detect_public_url()
+            ttl_map = load_workspace_ttl(config.data_dir)
+            exp = ttl_map.get(entry.rel_path)
+            tok, stream_url, dl_url, eff_exp = direct_store.register_workspace_file(
+                entry.rel_path,
+                owner_id=uid,
+                expires_at=exp,
+            )
+            rem_h = max(1.0, (eff_exp - time.time()) / 3600.0) if eff_exp else DEFAULT_WORKSPACE_TTL_HOURS
+            st = direct_store.status_summary()
+            vid_flag = bool(entry.is_video or is_video_file(target))
+            card_txt = format_workspace_saved_card(
+                filename=entry.name,
+                size_bytes=entry.size,
+                stream_url=stream_url,
+                download_url=dl_url,
+                ttl_hours=rem_h,
+                port=int(st.get("port") or 8080),
+                is_video=vid_flag,
+                title_prefix="🔗 **Enlace HTTP Directo (`/ls`)**",
+            )
+            kb = build_workspace_saved_keyboard(
+                tok,
+                stream_url,
+                dl_url,
+                is_video=vid_flag,
+                include_ls_btn=True,
+            )
+            await safe_reply_text(query.message, card_txt, reply_markup=kb, disable_web_page_preview=True)
+            await query.answer("Enlace HTTP generado.")
+            return
+
         if act == "del":
             if target.is_dir():
                 shutil.rmtree(target, ignore_errors=True)
             else:
                 target.unlink(missing_ok=True)
             remove_workspace_ttl(config.data_dir, entry.rel_path)
+            if direct_store is not None and hasattr(direct_store, "revoke_workspace_path"):
+                direct_store.revoke_workspace_path(entry.rel_path)
             await _show_ls(query.message, uid, rel_path=rel_path, edit=True)
             await query.answer("Eliminado.")
         elif act == "extract":

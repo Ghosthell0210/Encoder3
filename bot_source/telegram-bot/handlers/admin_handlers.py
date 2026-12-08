@@ -48,6 +48,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger("hydrocompress.admin_handlers")
 
 
+from typing import Any
+
 def register_admin_handlers(
     app: Client,
     config: BotConfig,
@@ -57,6 +59,7 @@ def register_admin_handlers(
     module_auditor: ModuleAuditor | None = None,
     self_healer: SelfHealingSupervisor | None = None,
     on_restart_requested: Callable[[], Awaitable[None]] | None = None,
+    direct_store: Any | None = None,
 ) -> None:
     """Registra todos los comandos y callbacks de administración exclusivos para OWNER_ID."""
 
@@ -87,6 +90,19 @@ def register_admin_handlers(
         tg_badge = "TgCrypto OK" if net_snap["tgcrypto_active"] else "TgCrypto FALTA"
         dht_badge = "DHT=ON" if net_snap["torrent_dht"] else "DHT=OFF"
 
+        http_line = "Apagado"
+        if direct_store is not None and hasattr(direct_store, "status_summary"):
+            st = direct_store.status_summary()
+            if not st["enabled"]:
+                http_line = "Desactivado (DIRECT_LINK_ENABLED=0)"
+            elif st["bind_error"]:
+                http_line = f"⚠️ Error puerto {st['port']}"
+            elif st["listening"]:
+                eff_url = st["public_base_url"] or "sin URL pública (/seturl)"
+                http_line = f"ON :{st['port']} ({st['port_source']}) → {eff_url}"
+            else:
+                http_line = f"Inactivo (puerto {st['port']})"
+
         text = (
             "🛠️ **Panel de Administración · HydroCompress**\n"
             f"`{DIVIDER}`\n"
@@ -97,6 +113,7 @@ def register_admin_handlers(
             f"├ **Disco Libre:** `{human_size(telem.disk_free_bytes)}`\n"
             f"├ **Red / Vel:** `{net_snap['mtproto_sockets']} sockets/{net_snap['mtproto_workers']} partes · {tg_badge} · {dht_badge} (TCP={net_snap['tcp_connections']}, UDP={net_snap['udp_connections']})`\n"
             f"├ **Subida >2GB:** `{uploader}`\n"
+            f"├ **Servidor HTTP /ls:** `{safe_code(http_line, 64)}`\n"
             f"├ **Proxies Web:** `{safe_code(px_label, 52)}`\n"
             f"├ **Cuenta Premium:** `{user_session.status_label()}`\n"
             f"└ **Auto-Reparación:** `{heals} internas · {restarts} proceso`"
@@ -483,6 +500,107 @@ def register_admin_handlers(
         config.dump_chat_id = cid
         await message.reply_text(
             f"✅ Canal puente configurado en `{cid}`." if cid != 0 else "🔌 Canal puente desactivado."
+        )
+
+    @app.on_message(filters.command("seturl"))
+    async def cmd_seturl(_client: Client, message: Message) -> None:
+        if not await _is_owner(message):
+            return
+        if direct_store is None or not hasattr(direct_store, "status_summary"):
+            await safe_reply_text(message, "⚠️ El servidor de enlaces HTTP directos no está inicializado.")
+            return
+        parts = (message.text or "").split(None, 1)
+        arg = parts[1].strip() if len(parts) >= 2 else ""
+
+        if not arg or arg.lower() in {"status", "estado", "info"}:
+            st = direct_store.status_summary()
+            eff = st["public_base_url"] or "No configurada"
+            state_txt = "🟢 Escuchando" if st["listening"] else ("⚠️ Error puerto" if st["bind_error"] else "🔴 Apagado")
+            lines = [
+                "🌐 **Servidor HTTP Directo (`/ls`)**",
+                f"`{DIVIDER}`",
+                f"├ **Estado:** `{state_txt}`",
+                f"├ **Puerto local:** `{st['port']}` *(origen: {st['port_source']})*",
+                f"├ **URL pública efectiva:** `{safe_code(eff, 96)}`",
+                f"├ **Enlaces `/ls` activos:** `{st['workspace_links']}`",
+            ]
+            if st["bind_error"]:
+                lines.append(f"├ **Detalle error:** `{safe_code(st['bind_error'], 120)}`")
+            lines.extend([
+                "└ **Comandos:**",
+                "  • `/seturl https://tu-dominio-o-ip:puerto`",
+                "  • `/seturl auto` *(detectar IP pública + puerto)*",
+                "  • `/seturl test` *(probar si responde desde fuera)*",
+                "  • `/seturl off` *(limpiar URL manual)*",
+            ])
+            await safe_reply_text(message, "\n".join(lines), disable_web_page_preview=True)
+            return
+
+        low = arg.lower()
+        if low in {"off", "clear", "reset", "borrar"}:
+            direct_store.set_public_base_url("")
+            await db.set_setting("public_download_base_url", "")
+            await safe_reply_text(message, "🔌 URL manual limpiada. Se usará auto-detección o `.env`.")
+            return
+
+        if low in {"test", "probar", "check"}:
+            wait = await safe_reply_text(message, "🧪 **Probando accesibilidad externa del servidor HTTP...**")
+            eff = direct_store.get_effective_base_url() or await direct_store.auto_detect_public_url()
+            ok, ms, detail = await direct_store.test_public_reachability(eff)
+            icon = "✅" if ok else "❌"
+            extra = (
+                ""
+                if ok
+                else "\n\n💡 *Si el puerto de tu contenedor Pelican está cerrado desde fuera, usa una asignación/puerto abierto en Network o un proxy/túnel HTTPS y guarda la URL con `/seturl https://...`.*"
+            )
+            await safe_edit_text(
+                wait,
+                f"{icon} **Prueba HTTP Directo (`/ls`)**\n"
+                f"├ **URL:** `{safe_code(eff or 'sin URL', 96)}`\n"
+                f"├ **Latencia:** `{ms} ms`\n"
+                f"└ **Resultado:** `{safe_code(detail, 140)}`{extra}",
+                disable_web_page_preview=True,
+            )
+            return
+
+        if low == "auto":
+            wait = await safe_reply_text(message, "🔎 **Detectando IP pública y probando puerto del servidor...**")
+            direct_store.set_public_base_url("")
+            await db.set_setting("public_download_base_url", "")
+            detected = await direct_store.auto_detect_public_url()
+            if not detected:
+                await safe_edit_text(
+                    wait,
+                    "⚠️ No pude detectar la IP pública automáticamente. Configúrala con `/seturl http://TU_IP:PUERTO`.",
+                )
+                return
+            ok, ms, detail = await direct_store.test_public_reachability(detected)
+            badge = "✅ Accesible desde fuera" if ok else "⚠️ Detectada pero el puerto no respondió desde fuera"
+            await safe_edit_text(
+                wait,
+                f"🌐 **Auto-detección HTTP Directo:**\n"
+                f"├ **URL detectada:** `{safe_code(detected, 96)}`\n"
+                f"├ **Estado:** `{badge}` (`{ms} ms`)\n"
+                f"└ **Detalle:** `{safe_code(detail, 140)}`",
+                disable_web_page_preview=True,
+            )
+            return
+
+        try:
+            norm = direct_store.set_public_base_url(arg)
+        except ValueError as exc:
+            await safe_reply_text(message, f"⚠️ **URL inválida:** `{safe_code(exc, 180)}`")
+            return
+        await db.set_setting("public_download_base_url", norm)
+        wait = await safe_reply_text(message, f"🧪 **Guardada `{safe_code(norm, 96)}` · probando conexión...**")
+        ok, ms, detail = await direct_store.test_public_reachability(norm)
+        badge = "✅ Accesible" if ok else "⚠️ Guardada pero no respondió al healthcheck externo"
+        await safe_edit_text(
+            wait,
+            f"💾 **URL Pública Actualizada:** `{safe_code(norm, 96)}`\n"
+            f"├ **Estado:** `{badge}` (`{ms} ms`)\n"
+            f"└ **Detalle:** `{safe_code(detail, 140)}`",
+            disable_web_page_preview=True,
         )
 
     @app.on_message(filters.command("login"))

@@ -334,8 +334,14 @@ def _gofile_base_headers(account_token: str = "") -> dict[str, str]:
 def _gofile_download_headers(token: str) -> dict[str, str]:
     return {
         "Cookie": f"accountToken={token}",
+        "User-Agent": _UA,
         "Referer": "https://gofile.io/",
         "Origin": "https://gofile.io",
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-site",
     }
 
 

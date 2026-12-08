@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import math
 import random
@@ -25,7 +26,9 @@ from config import (
 )
 from core import net_guard
 from core.archive_tools import (
+    DEFAULT_WORKSPACE_TTL_HOURS,
     cleanup_expired_workspace_files,
+    is_video_file,
     register_workspace_ttl,
     unique_workspace_path,
 )
@@ -50,13 +53,28 @@ from core.media_tools import (
 )
 from core.resource_monitor import JobResourceMonitor, OwnerTelemetry, quick_owner_telemetry
 from core.torrent_downloader import download_torrent_or_magnet, is_magnet_link
+try:
+    from core.compucalitv import (
+        fetch_compucalitv_post,
+        is_compucalitv_url,
+        list_compucalitv_server_candidates,
+    )
+except ImportError:
+    fetch_compucalitv_post = None  # type: ignore
+    list_compucalitv_server_candidates = None  # type: ignore
+
+    def is_compucalitv_url(url: str) -> bool:  # type: ignore
+        return False
 from core.ui_helpers import (
     DIVIDER,
     ProgressUpdater,
     TransferProgressTracker,
     build_job_cancel_keyboard,
     build_live_recording_keyboard,
+    build_secondary_server_retry_keyboard,
+    build_workspace_saved_keyboard,
     format_progress_card,
+    format_workspace_saved_card,
     human_duration,
     human_size,
     safe_code,
@@ -176,6 +194,11 @@ class CompressionJob:
     source_chat_id: int = 0
     source_message_id: int = 0
     save_to_server: bool = False
+    preferred_source_url: str = ""
+    preferred_source_label: str = ""
+    preferred_provider: str = ""
+    excluded_source_urls: list[str] = field(default_factory=list)
+    strict_resolution: bool = True
 
 
 _AUDIO_LABELS = {
@@ -375,6 +398,7 @@ class QueueManager:
         self._shutting_down = False
         self._domain_last_job_end: dict[str, float] = {}
         self._batches: dict[str, BatchState] = {}
+        self.pending_retry_jobs: dict[str, dict[str, Any]] = {}
 
     def register_batch(
         self,
@@ -484,6 +508,11 @@ class QueueManager:
             "source_chat_id": int(src_chat_id or 0),
             "source_message_id": int(src_msg_id or 0),
             "save_to_server": bool(job.save_to_server),
+            "preferred_source_url": str(job.preferred_source_url or ""),
+            "preferred_source_label": str(job.preferred_source_label or ""),
+            "preferred_provider": str(job.preferred_provider or ""),
+            "excluded_source_urls": list(job.excluded_source_urls or []),
+            "strict_resolution": bool(job.strict_resolution),
             "created_at": float(job.created_at),
         }
 
@@ -567,6 +596,11 @@ class QueueManager:
                 source_chat_id=src_chat_id,
                 source_message_id=src_msg_id,
                 save_to_server=bool(row.get("save_to_server", False)),
+                preferred_source_url=str(row.get("preferred_source_url") or ""),
+                preferred_source_label=str(row.get("preferred_source_label") or ""),
+                preferred_provider=str(row.get("preferred_provider") or ""),
+                excluded_source_urls=list(row.get("excluded_source_urls") or []),
+                strict_resolution=bool(row.get("strict_resolution", True)),
             )
             await self.enqueue(job)
             restored += 1
@@ -758,9 +792,15 @@ class QueueManager:
             return out_cid, out_title or str(out_cid)
         return job.chat_id, ""
 
-    async def _send_text_safe(self, chat_id: int, text: str) -> None:
+    async def _send_text_safe(self, chat_id: int, text: str, reply_markup: Any = None) -> None:
         with contextlib.suppress(Exception):
-            await safe_send_message(self.client, chat_id, text, disable_web_page_preview=True)
+            await safe_send_message(
+                self.client,
+                chat_id,
+                text,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
 
     def _owner_telemetry(self, job: CompressionJob) -> OwnerTelemetry | None:
         if job.user_id != self.config.owner_id:
@@ -1308,6 +1348,29 @@ class QueueManager:
                         url_domain_key = domain_key
 
                     retry_deadline = time.monotonic() + _DOWNLOAD_RETRY_MAX_TOTAL_SEC
+                    extra_dl_kwargs: dict[str, Any] = {}
+                    try:
+                        dl_params = inspect.signature(download_from_url).parameters
+                        accepts_var_kw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in dl_params.values()
+                        )
+                        if accepts_var_kw or "preferred_source_url" in dl_params:
+                            extra_dl_kwargs["preferred_source_url"] = job.preferred_source_url
+                        if accepts_var_kw or "preferred_provider" in dl_params:
+                            extra_dl_kwargs["preferred_provider"] = job.preferred_provider
+                        if accepts_var_kw or "excluded_source_urls" in dl_params:
+                            extra_dl_kwargs["excluded_source_urls"] = list(job.excluded_source_urls or [])
+                        if accepts_var_kw or "strict_resolution" in dl_params:
+                            extra_dl_kwargs["strict_resolution"] = bool(job.strict_resolution)
+                    except Exception:
+                        if job.preferred_source_url:
+                            extra_dl_kwargs["preferred_source_url"] = job.preferred_source_url
+                        if job.preferred_provider and job.preferred_provider != "auto":
+                            extra_dl_kwargs["preferred_provider"] = job.preferred_provider
+                        if job.excluded_source_urls:
+                            extra_dl_kwargs["excluded_source_urls"] = list(job.excluded_source_urls)
+                        if job.strict_resolution:
+                            extra_dl_kwargs["strict_resolution"] = True
                     for attempt_idx in range(len(_DOWNLOAD_RETRY_DELAYS_SEC) + 1):
                         if job.cancel_event.is_set():
                             raise JobCancelledError("Descarga cancelada.")
@@ -1323,6 +1386,7 @@ class QueueManager:
                                 cookies=job.download_cookies,
                                 on_progress=_url_prog,
                                 audio_lang=job.download_audio_lang or None,
+                                **extra_dl_kwargs,
                             )
                             break
                         except JobCancelledError:
@@ -1717,19 +1781,46 @@ class QueueManager:
                         shutil.copy2(str(output_path), str(saved_path))
                         with contextlib.suppress(OSError):
                             output_path.unlink(missing_ok=True)
-                    register_workspace_ttl(self.config.workspace_dir, self.config.data_dir, saved_path)
+                    expires_at = register_workspace_ttl(self.config.workspace_dir, self.config.data_dir, saved_path)
+
+                    ws_token = ""
+                    stream_url = ""
+                    dl_url = ""
+                    srv_port = int(getattr(self.config, "direct_link_port", 8080) or 8080)
+                    if self.direct_store is not None and hasattr(self.direct_store, "register_workspace_file"):
+                        try:
+                            if not self.direct_store.get_effective_base_url():
+                                await self.direct_store.auto_detect_public_url()
+                            rel_ws = saved_path.resolve().relative_to(self.config.workspace_dir.resolve()).as_posix()
+                            ws_token, stream_url, dl_url, _ = self.direct_store.register_workspace_file(
+                                rel_ws,
+                                owner_id=job.user_id,
+                                expires_at=expires_at,
+                            )
+                            st = self.direct_store.status_summary()
+                            srv_port = int(st.get("port") or srv_port)
+                        except Exception as link_exc:
+                            logger.debug("No se pudo generar enlace HTTP directo para /ls: %s", link_exc)
+
+                    vid_flag = bool(is_video_file(saved_path))
                     dest_chat_id, _dest_title = await self._resolve_destination_chat(job)
-                    saved_msg = (
-                        f"💾 **Guardado en Servidor (`/ls`)**\n"
-                        f"`{DIVIDER}`\n"
-                        f"├ **Archivo:** `{safe_code(saved_path.name, 64)}`\n"
-                        f"├ **Tamaño:** `{human_size(out_size)}`\n"
-                        f"├ **Retención:** `48 horas` (auto-eliminación programada)\n"
-                        f"└ Usa `/ls` para verlo, enviarlo a Telegram, comprimirlo o borrarlo."
+                    saved_msg = format_workspace_saved_card(
+                        filename=saved_path.name,
+                        size_bytes=out_size,
+                        stream_url=stream_url,
+                        download_url=dl_url,
+                        ttl_hours=DEFAULT_WORKSPACE_TTL_HOURS,
+                        port=srv_port,
+                        is_video=vid_flag,
                     )
-                    await self._send_text_safe(dest_chat_id, saved_msg)
+                    saved_kb = (
+                        build_workspace_saved_keyboard(ws_token, stream_url, dl_url, is_video=vid_flag)
+                        if ws_token
+                        else None
+                    )
+                    await self._send_text_safe(dest_chat_id, saved_msg, reply_markup=saved_kb)
                     if dest_chat_id != job.chat_id:
-                        await self._send_text_safe(job.chat_id, saved_msg)
+                        await self._send_text_safe(job.chat_id, saved_msg, reply_markup=saved_kb)
                 elif active_batch is not None:
                     defer_cleanup = True
                     metrics = await monitor.stop()
@@ -1867,14 +1958,100 @@ class QueueManager:
                 exc,
                 exc_info=True,
             )
-            await updater.update(
+            retry_kb = None
+            retry_hint_line = ""
+            if (
+                job.source_url
+                and is_compucalitv_url(job.source_url)
+                and fetch_compucalitv_post is not None
+                and list_compucalitv_server_candidates is not None
+            ):
+                ccv_post = None
+                with contextlib.suppress(Exception):
+                    ccv_post = await fetch_compucalitv_post(job.source_url)
+                if ccv_post is not None:
+                    tried_urls: set[str] = {
+                        str(u).strip() for u in (job.excluded_source_urls or []) if str(u).strip()
+                    }
+                    if job.preferred_source_url:
+                        tried_urls.add(job.preferred_source_url.strip())
+                    else:
+                        # En modo Auto ya intentamos los servidores directos/embeds de la resolución exacta
+                        auto_cands = list_compucalitv_server_candidates(
+                            ccv_post,
+                            max_height=job.download_max_height,
+                            exclude_urls=tried_urls,
+                        )
+                        if job.preferred_provider:
+                            for ac in auto_cands:
+                                if ac.provider == job.preferred_provider.lower() or (
+                                    job.preferred_provider.lower() == "embed" and ac.kind == "embed"
+                                ):
+                                    tried_urls.add(ac.url)
+                        else:
+                            non_match = [
+                                ac for ac in auto_cands if not (ac.matches_height and ac.kind in {"host", "embed"})
+                            ]
+                            if non_match:
+                                for ac in auto_cands:
+                                    if ac.matches_height and ac.kind in {"host", "embed"}:
+                                        tried_urls.add(ac.url)
+                    remaining = list_compucalitv_server_candidates(
+                        ccv_post,
+                        max_height=job.download_max_height,
+                        exclude_urls=tried_urls,
+                    )
+                    if remaining:
+                        retry_token = secrets.token_hex(4)
+                        while len(self.pending_retry_jobs) >= 80:
+                            oldest_k = next(iter(self.pending_retry_jobs))
+                            self.pending_retry_jobs.pop(oldest_k, None)
+                        self.pending_retry_jobs[retry_token] = {
+                            "job": job,
+                            "post": ccv_post,
+                            "candidates": remaining,
+                            "tried_urls": sorted(tried_urls),
+                            "created_at": time.monotonic(),
+                        }
+                        retry_kb = build_secondary_server_retry_keyboard(
+                            retry_token,
+                            remaining,
+                            selected_height=job.download_max_height,
+                        )
+                        retry_hint_line = (
+                            f"\n├ **Respaldo:** `{len(remaining)} servidor(es) alternativo(s) disponible(s)`"
+                        )
+
+            srv_failed_line = (
+                f"\n├ **Servidor fallido:** `{safe_code(job.preferred_source_label, 36)}`"
+                if job.preferred_source_label
+                else ""
+            )
+            err_card_text = (
                 f"❌ **Error en el trabajo `{job.job_id}`**\n"
                 f"`{DIVIDER}`\n"
+                f"├ **Archivo:** `{safe_code(job.filename, 46)}`"
+                f"{srv_failed_line}\n"
                 f"├ **Etapa:** `{safe_code(job.stage, 48)}`\n"
-                f"├ **Motivo:** `{err_category}` (`{'pasajero' if is_transient else 'definitivo'}`)\n"
-                f"└ **Detalle:** `{err_clean}`",
-                force=True,
+                f"├ **Motivo:** `{err_category}` (`{'pasajero' if is_transient else 'definitivo'}`)"
+                f"{retry_hint_line}\n"
+                f"└ **Detalle:** `{err_clean}`"
             )
+            if updater.message is not None:
+                await updater.update(
+                    err_card_text,
+                    reply_markup=retry_kb,
+                    force=True,
+                )
+            elif retry_kb is not None and job.chat_id:
+                with contextlib.suppress(Exception):
+                    await safe_send_message(
+                        self.client,
+                        job.chat_id,
+                        err_card_text,
+                        reply_markup=retry_kb,
+                        disable_web_page_preview=True,
+                    )
             if collector.has_issues:
                 report_path = collector.save_report(
                     self.config.data_dir / "job_logs",

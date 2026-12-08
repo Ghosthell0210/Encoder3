@@ -158,6 +158,84 @@ async def fetch_gofile_contents_via_browser(
     return captured["data"], token
 
 
+async def _stream_with_browser_cookies(
+    url: str,
+    dest_path: Path,
+    hdrs: dict[str, str],
+    cancel_event: asyncio.Event | None,
+    on_progress: Callable[[int, int, float], Awaitable[None]] | None,
+) -> Path | None:
+    """Intenta descargar el enlace CDN usando curl_cffi con las cookies exactas de Chromium."""
+    import time as _t
+    from core.ffmpeg_bootstrap import has_curl_cffi
+
+    if not has_curl_cffi():
+        return None
+    from curl_cffi.requests import AsyncSession
+
+    active_proxy = net_guard.get_active_proxy(url)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    sess_kw: dict[str, Any] = {"impersonate": "chrome", "timeout": 0}
+    try:
+        from curl_cffi.curl import CurlOpt
+
+        sess_kw["curl_options"] = {
+            CurlOpt.CONNECTTIMEOUT: 20,
+            CurlOpt.LOW_SPEED_LIMIT: 1024,
+            CurlOpt.LOW_SPEED_TIME: 90,
+        }
+    except Exception:
+        pass
+
+    try:
+        async with AsyncSession(**sess_kw) as sess:
+            stream_kw: dict[str, Any] = {"headers": hdrs, "allow_redirects": True}
+            if active_proxy:
+                stream_kw["proxy"] = active_proxy
+            async with sess.stream("GET", url, **stream_kw) as resp:
+                if resp.status_code in (401, 403, 429) or resp.status_code >= 400:
+                    logger.debug("GoFile cookie-stream devolvió HTTP %s para %s", resp.status_code, url[:80])
+                    return None
+                ctype = (resp.headers.get("Content-Type") or resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                if ctype in {"text/html", "application/xhtml+xml", "application/json"}:
+                    return None
+                clen_raw = resp.headers.get("Content-Length") or resp.headers.get("content-length") or 0
+                total = int(clen_raw) if str(clen_raw).isdigit() else 0
+                done = 0
+                t0 = _t.monotonic()
+                last_cb = 0.0
+                first_chunk = True
+                with dest_path.open("wb") as fp:
+                    async for chunk in resp.aiter_content(chunk_size=256 * 1024):
+                        if cancel_event and cancel_event.is_set():
+                            raise GofileBrowserError("Descarga cancelada por el usuario.")
+                        if not chunk:
+                            continue
+                        if first_chunk:
+                            first_chunk = False
+                            head = chunk.lstrip()[:96].lower()
+                            if head.startswith((b"<!doctype", b"<html", b"<head", b"<title", b"<?xml", b'{"status":"error')):
+                                fp.close()
+                                dest_path.unlink(missing_ok=True)
+                                return None
+                        fp.write(chunk)
+                        done += len(chunk)
+                        now = _t.monotonic()
+                        if on_progress and (now - last_cb >= 1.5 or (total > 0 and done >= total)):
+                            last_cb = now
+                            await on_progress(done, total, done / max(0.2, now - t0))
+                if dest_path.is_file() and dest_path.stat().st_size > 0 and (total == 0 or done >= total):
+                    return dest_path
+                dest_path.unlink(missing_ok=True)
+                return None
+    except GofileBrowserError:
+        raise
+    except Exception as exc:
+        logger.debug("GoFile cookie-stream falló (%s): %s", type(exc).__name__, exc)
+        dest_path.unlink(missing_ok=True)
+        return None
+
+
 async def download_gofile_via_browser(
     page_url: str,
     dest_path: Path,
@@ -165,15 +243,18 @@ async def download_gofile_via_browser(
     bin_dir: Path | None = None,
     cancel_event: asyncio.Event | None = None,
     timeout_sec: float = 180.0,
+    on_progress: Callable[[int, int, float], Awaitable[None]] | None = None,
 ) -> Path:
-    """Descarga un archivo de GoFile usando Playwright Chromium con su sesión real y cookies activas."""
+    """Descarga un archivo de GoFile usando Chromium (/d/... o CDN directo) con cookies activas."""
     from urllib.parse import unquote, urlparse
 
     parsed = urlparse(page_url)
-    m = re.search(r"/d/([A-Za-z0-9_-]+)", parsed.path or "")
-    if not m:
+    path_str = parsed.path or ""
+    m = re.search(r"/d/([A-Za-z0-9_-]+)", path_str)
+    is_direct_cdn = bool(re.search(r"/download/(?:web/|direct/)?[A-Za-z0-9_-]+/.+", path_str))
+    if not m and not is_direct_cdn:
         raise GofileBrowserError("URL de GoFile no válida para descarga por navegador.")
-    content_id = m.group(1)
+    content_id = m.group(1) if m else ""
     wanted_id = (item_id or unquote(parsed.fragment or "")).strip()
 
     safe_env = build_disk_safe_env(bin_dir)
@@ -190,7 +271,7 @@ async def download_gofile_via_browser(
 
     from playwright.async_api import async_playwright
 
-    clean_page_url = f"https://gofile.io/d/{content_id}"
+    clean_page_url = f"https://gofile.io/d/{content_id}" if content_id else "https://gofile.io/"
     captured: dict[str, Any] = {}
     contents_ready = asyncio.Event()
     tasks: set[asyncio.Task[Any]] = set()
@@ -209,7 +290,7 @@ async def download_gofile_via_browser(
     }
     if exe is not None and os.path.exists(exe):
         launch_kwargs["executable_path"] = str(exe)
-    pw_proxy = net_guard.playwright_proxy_config(net_guard.get_active_proxy(clean_page_url))
+    pw_proxy = net_guard.playwright_proxy_config(net_guard.get_active_proxy(page_url))
     if pw_proxy is not None:
         launch_kwargs["proxy"] = pw_proxy
 
@@ -227,76 +308,164 @@ async def download_gofile_via_browser(
                 accept_downloads=True,
             )
 
-            async def _block_heavy(route: Any) -> None:
-                if route.request.resource_type in _BLOCKED_RESOURCES:
+            async def _block_assets_only(route: Any) -> None:
+                if route.request.resource_type in {"image", "font"}:
                     await route.abort()
                 else:
                     await route.continue_()
 
-            await ctx.route("**/*", _block_heavy)
+            await ctx.route("**/*", _block_assets_only)
             page = await ctx.new_page()
 
-            async def _on_response(resp: Any) -> None:
-                try:
-                    if resp.request.method != "GET" or f"/contents/{content_id}" not in str(resp.url):
+            if content_id:
+                async def _on_response(resp: Any) -> None:
+                    try:
+                        if resp.request.method != "GET" or f"/contents/{content_id}" not in str(resp.url):
+                            return
+                        body = await resp.json()
+                    except Exception:  # noqa: BLE001
                         return
-                    body = await resp.json()
-                except Exception:  # noqa: BLE001
-                    return
-                if isinstance(body, dict) and body.get("status") == "ok" and isinstance(body.get("data"), dict):
-                    captured["data"] = body["data"]
-                    contents_ready.set()
+                    if isinstance(body, dict) and body.get("status") == "ok" and isinstance(body.get("data"), dict):
+                        captured["data"] = body["data"]
+                        contents_ready.set()
 
-            def _spawn(resp: Any) -> None:
-                t = asyncio.create_task(_on_response(resp))
-                tasks.add(t)
-                t.add_done_callback(tasks.discard)
+                def _spawn(resp: Any) -> None:
+                    t = asyncio.create_task(_on_response(resp))
+                    tasks.add(t)
+                    t.add_done_callback(tasks.discard)
 
-            page.on("response", _spawn)
-            with contextlib.suppress(Exception):
-                await page.goto(clean_page_url, wait_until="domcontentloaded", timeout=35_000)
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(contents_ready.wait(), timeout=35.0)
+                page.on("response", _spawn)
+                with contextlib.suppress(Exception):
+                    await page.goto(clean_page_url, wait_until="domcontentloaded", timeout=35_000)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(contents_ready.wait(), timeout=25.0)
 
-            data = captured.get("data") or {}
-            target_link = ""
-            if isinstance(data, dict) and data.get("type") == "file" and data.get("link"):
-                target_link = str(data.get("link") or "")
+                data = captured.get("data") or {}
+                target_link = ""
+                if isinstance(data, dict) and data.get("type") == "file" and data.get("link"):
+                    target_link = str(data.get("link") or "")
+                else:
+                    children = data.get("children") if isinstance(data, dict) else {}
+                    child_iter = children.values() if isinstance(children, dict) else (children if isinstance(children, list) else [])
+                    for child in child_iter:
+                        if not isinstance(child, dict) or child.get("type") == "folder":
+                            continue
+                        link = str(child.get("link") or "")
+                        if not link:
+                            continue
+                        if wanted_id and str(child.get("id") or "") == wanted_id:
+                            target_link = link
+                            break
+                        if not target_link:
+                            target_link = link
             else:
-                children = data.get("children") if isinstance(data, dict) else {}
-                child_iter = children.values() if isinstance(children, dict) else (children if isinstance(children, list) else [])
-                for child in child_iter:
-                    if not isinstance(child, dict) or child.get("type") == "folder":
-                        continue
-                    link = str(child.get("link") or "")
-                    if not link:
-                        continue
-                    if wanted_id and str(child.get("id") or "") == wanted_id:
-                        target_link = link
-                        break
-                    if not target_link:
-                        target_link = link
+                # Para CDN directo (/download/web/...), inicializar cookies en gofile.io primero
+                with contextlib.suppress(Exception):
+                    await page.goto(clean_page_url, wait_until="domcontentloaded", timeout=20_000)
+                await asyncio.sleep(1.5)
+                target_link = page_url
 
             if not target_link:
                 raise GofileBrowserError("GoFile no devolvió un enlace descargable en el navegador.")
             if cancel_event and cancel_event.is_set():
                 raise GofileBrowserError("Descarga cancelada por el usuario.")
 
-            dl_timeout_ms = int(max(30.0, timeout_sec) * 1000)
-            async with page.expect_download(timeout=dl_timeout_ms) as dl_info:
-                await page.evaluate(
-                    """(href) => {
-                        const a = document.createElement('a');
-                        a.href = href;
-                        a.download = '';
-                        a.rel = 'noopener';
-                        document.body.appendChild(a);
-                        a.click();
-                        a.remove();
-                    }""",
-                    target_link,
-                )
-            download = await dl_info.value
+            # Extraer cookies reales de la sesión Chromium (incluyendo accountToken)
+            cookies_list = await ctx.cookies()
+            cookie_pairs = [
+                f"{ck.get('name')}={ck.get('value')}"
+                for ck in cookies_list
+                if ck.get("name") and ck.get("value") is not None and "gofile" in str(ck.get("domain", ""))
+            ]
+            if not any(c.startswith("accountToken=") for c in cookie_pairs):
+                with contextlib.suppress(Exception):
+                    ls_tok = str(await page.evaluate("() => localStorage.getItem('accountToken') || ''") or "").strip()
+                    if ls_tok:
+                        cookie_pairs.append(f"accountToken={ls_tok}")
+
+            cookie_hdr = "; ".join(cookie_pairs)
+            stream_hdrs = {
+                "User-Agent": _UA,
+                "Referer": "https://gofile.io/",
+                "Origin": "https://gofile.io",
+                "Accept": "*/*",
+                "Accept-Language": "en-US,en;q=0.9",
+            }
+            if cookie_hdr:
+                stream_hdrs["Cookie"] = cookie_hdr
+
+            # Paso 1: descarga directa en flujo único con cookies frescas de Chromium + progreso en vivo
+            streamed = await _stream_with_browser_cookies(
+                target_link, dest_path, stream_hdrs, cancel_event, on_progress
+            )
+            if streamed is not None:
+                return streamed
+
+            # Paso 2: intento en el navegador con espera corta de inicio (sin bloqueo ciego de 180s)
+            cdn_status_err: list[str] = []
+
+            def _watch_cdn_resp(resp: Any) -> None:
+                rurl = str(resp.url or "")
+                if ".gofile.io/download/" not in rurl and rurl != target_link:
+                    return
+                if resp.status in (401, 403, 429):
+                    cdn_status_err.append(f"HTTP {resp.status}")
+                else:
+                    hdrs_l = {k.lower(): v for k, v in (resp.headers or {}).items()}
+                    ct = hdrs_l.get("content-type", "").split(";", 1)[0].strip().lower()
+                    if ct in {"text/html", "application/xhtml+xml", "application/json"} and "attachment" not in hdrs_l.get("content-disposition", "").lower():
+                        cdn_status_err.append(f"HTML/JSON ({ct or resp.status})")
+
+            page.on("response", _watch_cdn_resp)
+            start_wait_ms = int(min(30.0, max(15.0, float(timeout_sec))) * 1000)
+
+            download = None
+            try:
+                async with page.expect_download(timeout=start_wait_ms) as dl_info:
+                    clicked_ui = False
+                    if content_id:
+                        for sel in (
+                            "button:has-text('Download')",
+                            "a:has-text('Download')",
+                            "button[title*='Download']",
+                            "a[download]",
+                        ):
+                            loc = page.locator(sel).first
+                            try:
+                                if await loc.count() > 0 and await loc.is_visible():
+                                    await loc.click(timeout=2000)
+                                    clicked_ui = True
+                                    break
+                            except Exception:
+                                pass
+                    if not clicked_ui:
+                        await page.evaluate(
+                            """(href) => {
+                                const a = document.createElement('a');
+                                a.href = href;
+                                a.download = '';
+                                a.rel = 'noopener';
+                                document.body.appendChild(a);
+                                a.click();
+                                a.remove();
+                            }""",
+                            target_link,
+                        )
+                download = await dl_info.value
+            except Exception as exc:
+                if cdn_status_err:
+                    reason = cdn_status_err[-1]
+                    if is_direct_cdn:
+                        raise GofileBrowserError(
+                            f"El enlace directo /download/web/ devolvió {reason} (caducó o requiere la sesión original; usa gofile.io/d/...)."
+                        ) from exc
+                    raise GofileBrowserError(
+                        f"GoFile rechazó la descarga incluso en Chromium ({reason}). Si tienes proxy en /proxy, actívalo o reintenta en 1 minuto."
+                    ) from exc
+                raise GofileBrowserError(
+                    f"GoFile no inició la descarga en el navegador dentro de {start_wait_ms // 1000}s."
+                ) from exc
+
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             await download.save_as(str(dest_path))
         finally:
@@ -309,6 +478,11 @@ async def download_gofile_via_browser(
     head = dest_path.read_bytes()[:96].lstrip().lower()
     if head.startswith((b"<!doctype", b"<html", b"<head", b"<title", b"<?xml", b'{"status":"error')):
         dest_path.unlink(missing_ok=True)
+        if is_direct_cdn:
+            raise GofileBrowserError(
+                "GoFile devolvió una página HTML en lugar del archivo real "
+                "(el enlace directo /download/web/ caducó o requiere la sesión original; usa el enlace gofile.io/d/...)."
+            )
         raise GofileBrowserError("GoFile devolvió HTML incluso desde el navegador Chromium.")
     return dest_path
 

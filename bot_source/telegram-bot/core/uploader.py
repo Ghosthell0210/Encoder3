@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import ipaddress
 import json
 import logging
+import mimetypes
 import re
 import secrets
 import shlex
@@ -21,19 +23,28 @@ from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 import aiohttp
 from aiohttp import web
 
-from config import BotConfig
+from config import BotConfig, normalize_public_base_url
 try:
     from core.compucalitv import (
         fetch_compucalitv_post,
+        format_compucali_provider_label,
         is_compucalitv_url,
+        list_compucalitv_server_candidates,
         rank_compucalitv_sources,
+        sort_compucalitv_hosts_by_health,
     )
 except ImportError:
     fetch_compucalitv_post = None  # type: ignore
+    def format_compucali_provider_label(provider: str, url: str = "") -> str:  # type: ignore
+        return provider or "Servidor"
     def is_compucalitv_url(url: str) -> bool:  # type: ignore
         return False
+    def list_compucalitv_server_candidates(*args: Any, **kwargs: Any) -> list[Any]:  # type: ignore
+        return []
     def rank_compucalitv_sources(*args: Any, **kwargs: Any) -> tuple[list[str], list[str], list[str]]:  # type: ignore
         return [], [], []
+    def sort_compucalitv_hosts_by_health(host_urls: list[str], *args: Any, **kwargs: Any) -> list[str]:  # type: ignore
+        return host_urls
 
 try:
     from core.animeyt import (
@@ -57,7 +68,14 @@ except ImportError:
     def plan_animeyt_download_candidates(*args: Any, **kwargs: Any) -> list[tuple[str, str]]:  # type: ignore
         return []
 from core import net_guard
-from core.archive_tools import extract_archive, is_archive_file, is_video_file
+from core.archive_tools import (
+    DEFAULT_WORKSPACE_TTL_HOURS,
+    extract_archive,
+    is_archive_file,
+    is_video_file,
+    load_workspace_ttl,
+    resolve_workspace_path,
+)
 from core.error_classify import HostLinkError, classify_download_error
 from core.ffmpeg_bootstrap import (
     build_disk_safe_env,
@@ -222,6 +240,8 @@ class UrlProbeResult:
     genres: list[str] = field(default_factory=list)
     languages: list[str] = field(default_factory=list)
     servers: list[str] = field(default_factory=list)
+    server_candidates: list[Any] = field(default_factory=list)
+    ccv_post: Any = None
 
 
 def _estimate_stream_bytes(fmt: dict[str, Any], duration_sec: float, height: int) -> int:
@@ -1448,6 +1468,8 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                     genres=list(getattr(ccv_post, "genres", None) or []),
                     languages=list(getattr(ccv_post, "languages", None) or []),
                     servers=list(getattr(ccv_post, "servers", None) or []),
+                    server_candidates=list_compucalitv_server_candidates(ccv_post, sort_health=False),
+                    ccv_post=ccv_post,
                 )
         except ValueError:
             raise
@@ -1691,7 +1713,7 @@ async def _try_multirange_aiohttp(
     if out_path.is_file() and out_path.stat().st_size > 0:
         return None
     if "gofile.io" in (url or "").lower():
-        workers = min(workers, 2)
+        return None
 
     active_proxy = net_guard.get_active_proxy(url)
     aiohttp_proxy = (
@@ -1867,7 +1889,7 @@ async def _stream_direct_http_or_curl(
 ) -> Path:
     url = _validate_external_url(url)
 
-    if allow_multirange:
+    if allow_multirange and "gofile.io" not in url.lower():
         try:
             mr_path = await _try_multirange_aiohttp(
                 url, out_path, headers, cancel_event, expected_size, on_progress
@@ -2577,6 +2599,10 @@ async def download_from_url(
     cookies: list[dict[str, Any]] | None = None,
     on_progress: DownloadProgressCb | None = None,
     audio_lang: str | None = None,
+    preferred_source_url: str = "",
+    preferred_provider: str = "",
+    excluded_source_urls: set[str] | list[str] | None = None,
+    strict_resolution: bool = True,
 ) -> Path:
     """Descarga archivo directo o vía yt-dlp con rescate automático curl-cffi + Playwright Chromium."""
     url = _validate_external_url(url)
@@ -2723,6 +2749,7 @@ async def download_from_url(
                     out_fallback,
                     bin_dir=bin_dir,
                     cancel_event=cancel_event,
+                    on_progress=on_progress,
                 )
             raise
 
@@ -2741,8 +2768,11 @@ async def download_from_url(
             else:
                 hdrs_base.update(ext_res.headers)
 
-        is_dir_probe, head_sz, head_nm = await _head_direct_url(target_u, hdrs_base)
-        _ = is_dir_probe
+        if host_kind == "gofile" and (ext_res is not None or eff_hint):
+            head_sz, head_nm = 0, ""
+        else:
+            is_dir_probe, head_sz, head_nm = await _head_direct_url(target_u, hdrs_base)
+            _ = is_dir_probe
         eff_size = eff_size or head_sz
         fallback_url_name = unquote(urlparse(target_u).path.rstrip("/").rsplit("/", 1)[-1])
         final_name = "".join(
@@ -2805,7 +2835,9 @@ async def download_from_url(
             except Exception as retry_exc:
                 logger.warning("GoFile reintento tras renovar token falló (%s): %s", orig_host_url[:80], retry_exc)
                 gf_exc = retry_exc
-            if "/d/" in orig_host_url.lower():
+            if "/d/" in orig_host_url.lower() or re.search(
+                r"/download/(?:web/|direct/)?[A-Za-z0-9_-]+/.+", orig_host_url.lower()
+            ):
                 out_file.unlink(missing_ok=True)
                 from core.gofile_browser import download_gofile_via_browser
 
@@ -2814,6 +2846,7 @@ async def download_from_url(
                     out_file,
                     bin_dir=bin_dir,
                     cancel_event=cancel_event,
+                    on_progress=on_progress,
                 )
             raise gf_exc
 
@@ -2831,10 +2864,57 @@ async def download_from_url(
                     "Envía el enlace en el chat o ábrela desde /buscar para elegir temporada y episodios."
                 )
             filename_hint = filename_hint or f"{ccv_post.title}.mp4"
+            excluded_set = {str(u).strip() for u in (excluded_source_urls or []) if str(u).strip()}
             embeds, host_urls, magnet_urls = rank_compucalitv_sources(ccv_post, max_height=max_height)
-            host_urls = sort_urls_by_host_health(host_urls)
+            embeds = [u for u in embeds if u not in excluded_set]
+            host_urls = [u for u in host_urls if u not in excluded_set]
+            magnet_urls = [u for u in magnet_urls if u not in excluded_set]
+            host_urls = sort_compucalitv_hosts_by_health(host_urls, ccv_post, max_height=max_height)
+
+            pref_url = (preferred_source_url or "").strip()
+            pref_prov = (preferred_provider or "").strip().lower()
+            embed_url_set = {ps.url.strip() for ps in ccv_post.player_sources if ps.url.strip()}
+
+            if pref_url:
+                if pref_url.lower().startswith("magnet:?"):
+                    host_urls, embeds, magnet_urls = [], [], [pref_url]
+                elif pref_url in embed_url_set:
+                    host_urls, embeds, magnet_urls = [], [pref_url], []
+                else:
+                    host_urls, embeds, magnet_urls = [pref_url], [], []
+            elif pref_prov and pref_prov != "auto":
+                def _matches_prov(u_cand: str) -> bool:
+                    f_h = (identify_file_host(u_cand) or "").lower()
+                    if pref_prov == "embed":
+                        return u_cand in embed_url_set
+                    if f_h and f_h == pref_prov:
+                        return True
+                    return pref_prov in u_cand.lower()
+
+                host_urls = [u for u in host_urls if _matches_prov(u)]
+                embeds = [u for u in embeds if _matches_prov(u)]
+                magnet_urls = [u for u in magnet_urls if _matches_prov(u)]
+
+            if not pref_url and strict_resolution and max_height and max_height > 0:
+                dl_height_map = {dl.url.strip(): int(dl.height or 0) for dl in ccv_post.downloads if dl.url.strip()}
+                ps_height_map = {ps.url.strip(): int(ps.height or 0) for ps in ccv_post.player_sources if ps.url.strip()}
+                exact_hosts = [u for u in host_urls if dl_height_map.get(u, 0) == max_height]
+                exact_embeds = [u for u in embeds if ps_height_map.get(u, 0) == max_height]
+                untagged_embeds = [u for u in embeds if ps_height_map.get(u, 0) == 0]
+                if exact_hosts or exact_embeds:
+                    host_urls = exact_hosts
+                    embeds = exact_embeds + untagged_embeds
+                    exact_magnets = [u for u in magnet_urls if dl_height_map.get(u, 0) == max_height]
+                    magnet_urls = exact_magnets
+
             ytdlp_ccv = await asyncio.to_thread(ensure_ytdlp, bin_dir)
             ccv_errs: list[str] = []
+            host_embed_errs: list[str] = []
+            magnet_errs: list[str] = []
+            has_direct_or_embed = bool(host_urls or embeds)
+
+            def _src_label(src_u: str) -> str:
+                return format_compucali_provider_label("", src_u)
 
             async def _try_ccv_embed(embed_u: str) -> Path | None:
                 parsed_emb = urlparse(embed_u)
@@ -2842,6 +2922,7 @@ async def download_from_url(
                 emb_hdrs = {**extra_headers, "Referer": ccv_post.url}
                 if emb_origin:
                     emb_hdrs["Origin"] = emb_origin
+                local_err = ""
                 if ytdlp_ccv:
                     for imp in (False, True) if has_curl_cffi() else (False,):
                         rc_e, f_e, err_e = await _run_ytdlp_download(
@@ -2858,7 +2939,7 @@ async def download_from_url(
                         if rc_e == 0 and f_e is not None:
                             return f_e
                         if err_e:
-                            ccv_errs.append(err_e.splitlines()[-1][:120])
+                            local_err = err_e.splitlines()[-1][:100]
                 try:
                     inner = await sniff_web_media(embed_u, bin_dir=bin_dir, timeout_sec=26.0)
                     inner_hdrs = {**emb_hdrs, **inner.headers, "Referer": embed_u}
@@ -2908,10 +2989,16 @@ async def download_from_url(
                             )
                             if hls_m is not None:
                                 return hls_m
+                    if not sorted_inner and not local_err:
+                        local_err = "sin streams disponibles en embed"
                 except (JobCancelledError, ValueError):
                     raise
                 except Exception as exc:
-                    ccv_errs.append(str(exc)[:120])
+                    local_err = str(exc)[:100]
+                if local_err:
+                    msg_e = f"{_src_label(embed_u)} (Embed): {local_err}"
+                    ccv_errs.append(msg_e)
+                    host_embed_errs.append(msg_e)
                 return None
 
             async def _extract_ccv_archive_video(arc_path: Path) -> Path | None:
@@ -2952,6 +3039,8 @@ async def download_from_url(
                             listing = await probe_mega(safe_mega_u, bin_dir)
                             matched_node = _match_ccv_folder_node(listing.nodes, ccv_post, filename_hint)
                             if matched_node is None:
+                                host_embed_errs.append("Mega: episodio no encontrado en carpeta")
+                                ccv_errs.append("Mega: episodio no encontrado en carpeta")
                                 return None
                             clean_nd_name = "".join(
                                 c if c.isalnum() or c in " -_.()[]" else "_" for c in (matched_node.name or "episodio.mkv")
@@ -2972,22 +3061,31 @@ async def download_from_url(
                             if folder_mu and folder_mu.items:
                                 matched_mu = _match_ccv_folder_node(folder_mu.items, ccv_post, filename_hint)
                                 if matched_mu is None:
+                                    host_embed_errs.append("MegaUp: episodio no encontrado en carpeta")
+                                    ccv_errs.append("MegaUp: episodio no encontrado en carpeta")
                                     return None
                                 target_host_u = matched_mu.url
                         downloaded_p = await _download_host_with_recovery(
                             target_host_u,
-                            host_hint=identify_file_host(target_host_u) or h_kind,
+                            host_hint=identify_file_host(target_host_u) or h_kind or "",
                             cur_headers=extra_headers,
                             cur_filename_hint=filename_hint or "compucalitv.mkv",
                         )
 
                     if downloaded_p is not None and is_archive_file(downloaded_p) and ccv_post.post_type in {"movies", "episodes"}:
-                        return await _extract_ccv_archive_video(downloaded_p)
+                        extracted_vid = await _extract_ccv_archive_video(downloaded_p)
+                        if extracted_vid is None:
+                            msg_arc = f"{_src_label(host_u)}: archivo comprimido sin video válido"
+                            ccv_errs.append(msg_arc)
+                            host_embed_errs.append(msg_arc)
+                        return extracted_vid
                     return downloaded_p
                 except (JobCancelledError, ValueError):
                     raise
                 except Exception as exc:
-                    ccv_errs.append(str(exc)[:120])
+                    msg_h = f"{_src_label(host_u)}: {str(exc)[:100]}"
+                    ccv_errs.append(msg_h)
+                    host_embed_errs.append(msg_h)
                     return None
 
             async def _try_ccv_magnet(mag_u: str) -> Path | None:
@@ -2995,34 +3093,62 @@ async def download_from_url(
                     def _free_b() -> int:
                         return max(0, int(shutil.disk_usage(dest_dir).free) - 512 * 1024 * 1024)
 
+                    tor_kw: dict[str, Any] = {"cancel_event": cancel_event}
+                    try:
+                        tor_sig = inspect.signature(download_torrent_or_magnet)
+                        if has_direct_or_embed and "metadata_timeout_sec" in tor_sig.parameters:
+                            tor_kw["metadata_timeout_sec"] = 35.0
+                        if has_direct_or_embed and "stall_timeout_sec" in tor_sig.parameters:
+                            tor_kw["stall_timeout_sec"] = 90.0
+                    except Exception:
+                        pass
+
                     tor_res = await download_torrent_or_magnet(
                         mag_u,
                         dest_dir / "torrent_ccv",
                         _free_b,
-                        cancel_event=cancel_event,
+                        **tor_kw,
                     )
                     if tor_res.files:
                         return tor_res.files[0]
                 except JobCancelledError:
                     raise
                 except Exception as exc:
-                    ccv_errs.append(str(exc)[:120])
+                    msg_m = str(exc)[:100]
+                    ccv_errs.append(msg_m)
+                    magnet_errs.append(msg_m)
                 return None
 
-            for h_u in host_urls[:8]:
+            max_hosts = 1 if pref_url else 10
+            max_embeds = 1 if pref_url else 6
+            max_magnets = 1 if (pref_url or has_direct_or_embed) else 2
+
+            for h_u in host_urls[:max_hosts]:
                 res = await _try_ccv_host(h_u)
                 if res is not None:
                     return _apply_curated_filename(res, ccv_post.title, filename_hint)
-            for e_u in embeds[:4]:
+            for e_u in embeds[:max_embeds]:
                 res = await _try_ccv_embed(e_u)
                 if res is not None:
                     return _apply_curated_filename(res, ccv_post.title, filename_hint)
-            for mag_u in magnet_urls[:2]:
+            for mag_u in magnet_urls[:max_magnets]:
                 res = await _try_ccv_magnet(mag_u)
                 if res is not None:
                     return _apply_curated_filename(res, ccv_post.title, filename_hint)
 
-            tail_ccv = ccv_errs[-1] if ccv_errs else "sin fuentes disponibles"
+            if host_embed_errs:
+                summary_err = " · ".join(host_embed_errs[:2])
+                if magnet_errs:
+                    summary_err += " (+ magnet sin semillas)"
+                tail_ccv = summary_err[:240]
+            elif ccv_errs:
+                tail_ccv = ccv_errs[-1][:220]
+            elif pref_prov and pref_prov != "auto":
+                tail_ccv = f"sin fuentes en {format_compucali_provider_label(pref_prov)}"
+            elif max_height:
+                tail_ccv = f"sin fuentes disponibles en {max_height}p"
+            else:
+                tail_ccv = "sin fuentes disponibles"
             raise RuntimeError(f"No se pudo descargar '{ccv_post.title}' desde CompucaliTV ({tail_ccv}).")
 
     if is_animeyt_url(url):
@@ -3243,6 +3369,7 @@ async def download_from_url(
                     out_fallback,
                     bin_dir=bin_dir,
                     cancel_event=cancel_event,
+                    on_progress=on_progress,
                 )
             raise
         if ext_res_init:
@@ -3263,7 +3390,10 @@ async def download_from_url(
     safe_name = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in (filename_hint or "download.mp4")).strip(" .") or "download.mp4"
     cookies_file = write_netscape_cookies(cookies or [], dest_dir / "cookies.txt") if cookies else None
 
-    is_direct, expected_size, head_name = await _head_direct_url(url, extra_headers)
+    if host == "gofile":
+        is_direct, expected_size, head_name = True, host_expected_size, filename_hint
+    else:
+        is_direct, expected_size, head_name = await _head_direct_url(url, extra_headers)
     if is_direct or host or is_non_video_file(filename_hint or head_name, url):
         return await _download_host_with_recovery(
             orig_url,
@@ -3591,41 +3721,210 @@ async def upload_to_buzzheavier(
             return f"https://buzzheavier.com/{file_id}"
 
 
+_STREAM_MIME_OVERRIDES: dict[str, str] = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mkv": "video/x-matroska",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".avi": "video/x-msvideo",
+    ".ts": "video/mp2t",
+    ".flv": "video/x-flv",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".opus": "audio/opus",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+    ".wav": "audio/wav",
+    ".zip": "application/zip",
+    ".rar": "application/vnd.rar",
+    ".7z": "application/x-7z-compressed",
+    ".pdf": "application/pdf",
+}
+
+
 class DirectLinkStore:
-    """Servidor HTTP temporal para descargas >2 GB desde el puerto local del contenedor."""
+    """Servidor HTTP directo para streaming/descarga instantánea de /ls y archivos >2 GB."""
 
     def __init__(self, config: BotConfig) -> None:
         self.config = config
-        self.enabled = config.large_file_uploader == "direct_http" and bool(config.public_download_base_url)
+        self.enabled = bool(getattr(config, "direct_link_enabled", True))
         self._items: dict[str, tuple[Path, float]] = {}
+        self._ws_tokens: dict[str, dict[str, Any]] = {}
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
+        self._bind_error: str = ""
+        self._resolved_port: int = int(getattr(config, "direct_link_port", 8080) or 8080)
+        self._public_base_url: str = str(getattr(config, "public_download_base_url", "") or "").rstrip("/")
+        self.detected_public_ip: str = ""
+        data_dir = Path(getattr(config, "data_dir", Path(".")))
+        self._ws_links_file: Path = data_dir / "workspace_links.json"
+        self._load_workspace_tokens()
+
+    def _load_workspace_tokens(self) -> None:
+        if not self._ws_links_file.is_file():
+            self._ws_tokens = {}
+            return
+        try:
+            raw = json.loads(self._ws_links_file.read_text(encoding="utf-8"))
+        except Exception:
+            self._ws_tokens = {}
+            return
+        if not isinstance(raw, dict):
+            self._ws_tokens = {}
+            return
+        now = time.time()
+        loaded: dict[str, dict[str, Any]] = {}
+        for tok, meta in raw.items():
+            if not isinstance(tok, str) or not isinstance(meta, dict):
+                continue
+            rel = str(meta.get("rel_path") or "").strip().lstrip("/\\")
+            try:
+                exp = float(meta.get("expires_at") or 0)
+            except (TypeError, ValueError):
+                exp = 0.0
+            if not rel or exp <= now:
+                continue
+            loaded[tok] = {
+                "rel_path": rel,
+                "expires_at": exp,
+                "owner_id": int(meta.get("owner_id") or 0),
+            }
+        self._ws_tokens = loaded
+
+    def _save_workspace_tokens(self) -> None:
+        try:
+            self._ws_links_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._ws_links_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._ws_tokens, indent=2, sort_keys=True), encoding="utf-8")
+            tmp.replace(self._ws_links_file)
+        except OSError as exc:
+            logger.debug("No se pudo guardar %s: %s", self._ws_links_file, exc)
 
     def is_healthy(self) -> bool:
-        return (not self.enabled) or (self._runner is not None and self._site is not None)
+        if not self.enabled:
+            return True
+        if self._bind_error:
+            return False
+        return self._runner is not None and self._site is not None
+
+    def status_summary(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "listening": self._runner is not None and self._site is not None,
+            "host": str(getattr(self.config, "direct_link_host", "0.0.0.0")),
+            "port": self._resolved_port,
+            "port_source": str(getattr(self.config, "direct_link_port_source", "default")),
+            "bind_error": self._bind_error,
+            "public_base_url": self.get_effective_base_url(),
+            "configured_base_url": self._public_base_url,
+            "detected_ip": self.detected_public_ip,
+            "workspace_links": len(self._ws_tokens),
+            "temp_links": len(self._items),
+        }
+
+    def set_public_base_url(self, raw_url: str) -> str:
+        norm = normalize_public_base_url(raw_url)
+        self._public_base_url = norm
+        with contextlib.suppress(Exception):
+            self.config.public_download_base_url = norm
+        return norm
+
+    def get_effective_base_url(self) -> str:
+        if self._public_base_url:
+            return self._public_base_url
+        if self.detected_public_ip:
+            return f"http://{self.detected_public_ip}:{self._resolved_port}"
+        return ""
+
+    async def auto_detect_public_url(self) -> str:
+        """Detecta la IP pública de salida y construye la URL HTTP con el puerto activo."""
+        endpoints = (
+            "https://api.ipify.org",
+            "https://ipv4.icanhazip.com",
+            "https://ifconfig.me/ip",
+        )
+        timeout = aiohttp.ClientTimeout(total=5)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as sess:
+                for ep in endpoints:
+                    try:
+                        async with sess.get(ep, headers={"User-Agent": "curl/8.5"}) as resp:
+                            if resp.status >= 400:
+                                continue
+                            candidate = (await resp.text()).strip()
+                            ip_obj = ipaddress.ip_address(candidate)
+                            self.detected_public_ip = (
+                                f"[{ip_obj}]" if ip_obj.version == 6 else str(ip_obj)
+                            )
+                            return self.get_effective_base_url()
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        return self.get_effective_base_url()
+
+    async def test_public_reachability(self, base_url: str = "") -> tuple[bool, int, str]:
+        """Comprueba si la URL pública del servidor responde en /health."""
+        target_base = (base_url or self.get_effective_base_url()).strip().rstrip("/")
+        if not target_base:
+            return False, 0, "Sin URL pública configurada ni IP detectada."
+        try:
+            norm = normalize_public_base_url(target_base)
+        except ValueError as exc:
+            return False, 0, str(exc)
+        probe_url = f"{norm}/health"
+        timeout = aiohttp.ClientTimeout(total=6)
+        t0 = time.monotonic()
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as sess:
+                async with sess.get(probe_url) as resp:
+                    ms = int((time.monotonic() - t0) * 1000)
+                    body = (await resp.text())[:160]
+                    if resp.status == 200 and "ok" in body.lower():
+                        return True, ms, f"HTTP 200 en {probe_url}"
+                    return False, ms, f"HTTP {resp.status} en {probe_url}"
+        except Exception as exc:
+            ms = int((time.monotonic() - t0) * 1000)
+            return False, ms, f"Puerto inaccesible desde fuera ({type(exc).__name__}: {str(exc)[:100]})"
 
     async def start(self) -> None:
         if not self.enabled:
             return
+        self._bind_error = ""
         app = web.Application()
+        app.router.add_get("/health", self._handle_health)
         app.router.add_get("/dl/{token}/{filename}", self._handle_download)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
-        self._site = web.TCPSite(
-            self._runner,
-            host=self.config.direct_link_host,
-            port=self.config.direct_link_port,
-        )
-        await self._site.start()
+        host = str(getattr(self.config, "direct_link_host", "0.0.0.0") or "0.0.0.0")
+        port = int(getattr(self.config, "direct_link_port", 8080) or 8080)
+        self._resolved_port = port
+        self._site = web.TCPSite(self._runner, host=host, port=port)
+        try:
+            await self._site.start()
+        except OSError as exc:
+            self._bind_error = f"Puerto {port} ocupado o bloqueado: {exc}"
+            logger.warning("DirectLinkStore no pudo escuchar en %s:%s (%s)", host, port, exc)
+            with contextlib.suppress(Exception):
+                await self._runner.cleanup()
+            self._runner = None
+            self._site = None
+            return
         logger.info(
-            "Servidor DirectLinkStore activo en %s:%s",
-            self.config.direct_link_host,
-            self.config.direct_link_port,
+            "Servidor DirectLinkStore activo en %s:%s (origen=%s)",
+            host,
+            port,
+            getattr(self.config, "direct_link_port_source", "default"),
         )
+        if not self._public_base_url and not self.detected_public_ip:
+            asyncio.create_task(self.auto_detect_public_url())
 
     async def stop(self) -> None:
         if self._runner is not None:
-            await self._runner.cleanup()
+            with contextlib.suppress(Exception):
+                await self._runner.cleanup()
             self._runner = None
             self._site = None
 
@@ -3634,16 +3933,96 @@ class DirectLinkStore:
             return None
         await self.stop()
         await self.start()
+        if self._bind_error:
+            return f"DirectLinkStore sin puerto disponible ({self._bind_error})"
         return "Servidor HTTP DirectLinkStore reiniciado"
 
     def register_file(self, src_path: Path) -> str:
-        token = secrets.token_urlsafe(10)
+        token = secrets.token_urlsafe(12)
         dest = self.config.links_dir / f"{token}_{src_path.name}"
         src_path.replace(dest)
         exp = time.time() + self.config.direct_link_ttl_hours * 3600
         self._items[token] = (dest, exp)
-        base = self.config.public_download_base_url.rstrip("/")
-        return f"{base}/dl/{token}/{src_path.name}"
+        base = self.get_effective_base_url().rstrip("/")
+        safe_name = quote(src_path.name)
+        return f"{base}/dl/{token}/{safe_name}" if base else f"/dl/{token}/{safe_name}"
+
+    def register_workspace_file(
+        self,
+        rel_path: str,
+        *,
+        owner_id: int = 0,
+        expires_at: float | None = None,
+    ) -> tuple[str, str, str, float]:
+        """Genera o reutiliza un enlace HTTP directo persistente para un archivo en /ls."""
+        target = resolve_workspace_path(self.config.workspace_dir, rel_path)
+        if not target.is_file():
+            raise FileNotFoundError("El archivo solicitado no existe en /ls.")
+        ws_root = self.config.workspace_dir.resolve()
+        norm_rel = target.resolve().relative_to(ws_root).as_posix()
+
+        ttl_map = load_workspace_ttl(self.config.data_dir)
+        now = time.time()
+        exp = float(expires_at or ttl_map.get(norm_rel) or (now + DEFAULT_WORKSPACE_TTL_HOURS * 3600.0))
+
+        token = ""
+        for existing_tok, meta in list(self._ws_tokens.items()):
+            if meta.get("rel_path") == norm_rel:
+                if float(meta.get("expires_at") or 0) > now:
+                    token = existing_tok
+                    meta["expires_at"] = max(float(meta.get("expires_at") or 0), exp)
+                    if owner_id and not meta.get("owner_id"):
+                        meta["owner_id"] = int(owner_id)
+                    exp = float(meta["expires_at"])
+                else:
+                    self._ws_tokens.pop(existing_tok, None)
+                break
+
+        if not token:
+            token = secrets.token_urlsafe(18)
+            self._ws_tokens[token] = {
+                "rel_path": norm_rel,
+                "expires_at": exp,
+                "owner_id": int(owner_id or 0),
+            }
+
+        self._save_workspace_tokens()
+        base = self.get_effective_base_url().rstrip("/")
+        safe_name = quote(target.name)
+        stream_url = f"{base}/dl/{token}/{safe_name}" if base else ""
+        download_url = f"{stream_url}?dl=1" if stream_url else ""
+        return token, stream_url, download_url, exp
+
+    def get_workspace_entry_by_token(self, token: str) -> dict[str, Any] | None:
+        meta = self._ws_tokens.get(token)
+        if not meta:
+            return None
+        if float(meta.get("expires_at") or 0) <= time.time():
+            self._ws_tokens.pop(token, None)
+            self._save_workspace_tokens()
+            return None
+        return dict(meta)
+
+    def revoke_token(self, token: str) -> bool:
+        removed = self._ws_tokens.pop(token, None) is not None
+        if removed:
+            self._save_workspace_tokens()
+        return removed
+
+    def revoke_workspace_path(self, rel_path: str) -> int:
+        norm = (rel_path or "").strip().replace("\\", "/").strip("/")
+        if not norm:
+            return 0
+        prefix = f"{norm}/"
+        removed = 0
+        for tok, meta in list(self._ws_tokens.items()):
+            r = str(meta.get("rel_path") or "")
+            if r == norm or r.startswith(prefix):
+                self._ws_tokens.pop(tok, None)
+                removed += 1
+        if removed:
+            self._save_workspace_tokens()
+        return removed
 
     def cleanup_expired(self) -> int:
         now = time.time()
@@ -3653,16 +4032,68 @@ class DirectLinkStore:
                 self._items.pop(tok, None)
                 path.unlink(missing_ok=True)
                 removed += 1
+        ws_changed = False
+        for tok, meta in list(self._ws_tokens.items()):
+            exp = float(meta.get("expires_at") or 0)
+            rel = str(meta.get("rel_path") or "")
+            valid_file = False
+            with contextlib.suppress(PermissionError, OSError):
+                target = resolve_workspace_path(self.config.workspace_dir, rel)
+                valid_file = target.is_file()
+            if now >= exp or not valid_file:
+                self._ws_tokens.pop(tok, None)
+                ws_changed = True
+                removed += 1
+        if ws_changed:
+            self._save_workspace_tokens()
         return removed
 
+    async def _handle_health(self, _request: web.Request) -> web.Response:
+        return web.json_response({"status": "ok", "port": self._resolved_port})
+
     async def _handle_download(self, request: web.Request) -> web.StreamResponse:
-        token = request.match_info.get("token", "")
-        entry = self._items.get(token)
-        if not entry:
-            return web.Response(status=404, text="Enlace expirado o inexistente.")
-        path, exp = entry
-        if time.time() >= exp or not path.is_file():
-            self._items.pop(token, None)
-            path.unlink(missing_ok=True)
-            return web.Response(status=410, text="Enlace expirado.")
-        return web.FileResponse(path)
+        token = (request.match_info.get("token") or "").strip()
+        path: Path | None = None
+        exp = 0.0
+
+        ws_meta = self._ws_tokens.get(token)
+        if ws_meta is not None:
+            exp = float(ws_meta.get("expires_at") or 0)
+            if time.time() >= exp:
+                self._ws_tokens.pop(token, None)
+                self._save_workspace_tokens()
+                return web.Response(status=410, text="Enlace expirado.")
+            try:
+                candidate = resolve_workspace_path(self.config.workspace_dir, str(ws_meta.get("rel_path") or ""))
+            except PermissionError:
+                return web.Response(status=403, text="Acceso denegado.")
+            if not candidate.is_file():
+                self._ws_tokens.pop(token, None)
+                self._save_workspace_tokens()
+                return web.Response(status=404, text="Archivo eliminado o no disponible.")
+            path = candidate
+        else:
+            entry = self._items.get(token)
+            if not entry:
+                return web.Response(status=404, text="Enlace expirado o inexistente.")
+            path, exp = entry
+            if time.time() >= exp or not path.is_file():
+                self._items.pop(token, None)
+                path.unlink(missing_ok=True)
+                return web.Response(status=410, text="Enlace expirado.")
+
+        force_dl = request.query.get("dl", "").strip().lower() in {"1", "true", "yes"}
+        suffix = path.suffix.lower()
+        ctype = _STREAM_MIME_OVERRIDES.get(suffix) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        is_playable = ctype.startswith(("video/", "audio/", "image/"))
+        disp_kind = "attachment" if (force_dl or not is_playable) else "inline"
+        clean_ascii = re.sub(r'[\r\n"\\]+', "_", path.name)
+        utf8_name = quote(path.name)
+        headers = {
+            "Content-Type": ctype,
+            "Accept-Ranges": "bytes",
+            "Content-Disposition": f'{disp_kind}; filename="{clean_ascii}"; filename*=UTF-8\'\'{utf8_name}',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=300",
+        }
+        return web.FileResponse(path, headers=headers)

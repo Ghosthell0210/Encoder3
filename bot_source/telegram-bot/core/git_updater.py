@@ -211,28 +211,28 @@ async def _sync_requirements(repo_root: Path) -> bool:
 
 
 _FILE_SPECIFIC_HINTS: tuple[tuple[str, str], ...] = (
-    ("core/compucalitv.py", "🎬 CompucaliTV (fichas con póster/idioma, /estrenos, /ranking)"),
-    ("core/animeyt.py", "🌸 AnimeYT (episodios, idiomas y buscador)"),
+    ("core/compucalitv.py", "🎬 CompucaliTV: extracción de enlaces, calidad y fichas"),
+    ("core/animeyt.py", "🌸 AnimeYT: episodios, idiomas y buscador"),
     ("core/gofile_browser.py", "🌐 Respaldo Chromium para GoFile, MegaUp y Transfer.it"),
-    ("core/host_extractors.py", "🔗 Extractores de servidores (GoFile 429, MegaUp, Transfer.it, MediaFire)"),
-    ("core/uploader.py", "⬇️⬆️ Descargas y subidas (progreso en vivo Buzzheavier/GoFile, HLS, .rar y embeds)"),
-    ("core/queue_manager.py", "⚙️ Cola de trabajos, progreso de subida >2GB y guardado /ls (48h)"),
-    ("core/archive_tools.py", "📁 Gestor /ls, retención automática 48h y extracción .zip/.rar/.7z"),
-    ("core/ui_helpers.py", "🖼️ Fichas multimedia con carátula y teclados interactivos"),
-    ("handlers/user_handlers.py", "💬 Comandos del bot (/estrenos, /ranking, /ls) y flujo de descarga"),
-    ("handlers/admin_handlers.py", "🛠️ Panel admin y actualizador GitHub"),
-    ("core/fast_transfer.py", "⚡ Transferencia MTProto acelerada en Telegram"),
-    ("core/ffmpeg_engine.py", "🎞️ Motor de compresión FFmpeg (x265/x264/AV1)"),
+    ("core/host_extractors.py", "🔗 Extractores de servidores de descarga"),
+    ("core/uploader.py", "⬇️⬆️ Motor de descargas, subidas y streaming directo"),
+    ("core/queue_manager.py", "⚙️ Cola de trabajos, reintentos y entrega"),
+    ("core/archive_tools.py", "📁 Gestor /ls y extracción de archivos comprimidos"),
+    ("core/ui_helpers.py", "🖼️ Tarjetas y botones interactivos"),
+    ("handlers/user_handlers.py", "💬 Comandos y flujos interactivos del bot"),
+    ("handlers/admin_handlers.py", "🛠️ Panel admin y herramientas del propietario"),
+    ("core/fast_transfer.py", "⚡ Transferencia MTProto en Telegram"),
+    ("core/ffmpeg_engine.py", "🎞️ Motor de compresión FFmpeg"),
     ("core/series_extractor.py", "📺 Catálogo de temporadas y capítulos en series"),
-    ("core/unified_search.py", "🔎 Buscador unificado CompucaliTV + AnimeYT + Donghuas (/buscar)"),
-    ("core/donghua_search.py", "🐉 Buscador en 3 webs de Donghua (SeriesDonghua, DonghuaLife y Xiansear)"),
-    ("core/live_monitor.py", "🔔 Monitor de directos y estrenos (/canales, /seguir)"),
-    ("core/web_sniffer.py", "🕸️ Sniffer web Chromium para streams protegidos"),
-    ("core/torrent_downloader.py", "🧲 Descargas Torrent y enlaces Magnet"),
-    ("core/git_updater.py", "🔄 Actualizador GitHub y reporte detallado de cambios"),
-    ("core/self_healer.py", "🩺 Auto-reparación al reiniciar y avisos en canal"),
-    ("core/net_guard.py", "🛡️ Guardia de red, DNS y proxies"),
-    ("bot.py", "🚀 Arranque y limpieza inicial de temporales"),
+    ("core/unified_search.py", "🔎 Buscador unificado (/buscar)"),
+    ("core/donghua_search.py", "🐉 Buscador en las 3 webs de Donghua"),
+    ("core/live_monitor.py", "🔔 Monitor de directos y estrenos"),
+    ("core/web_sniffer.py", "🕸️ Sniffer web Chromium para streams"),
+    ("core/torrent_downloader.py", "🧲 Descargas Torrent y Magnet"),
+    ("core/git_updater.py", "🔄 Actualizador desde GitHub"),
+    ("core/self_healer.py", "🩺 Auto-reparación al reiniciar"),
+    ("core/net_guard.py", "🛡️ Protección de red y DNS"),
+    ("bot.py", "🚀 Arranque y configuración inicial"),
 )
 
 _NOISE_COMMIT_RE = re.compile(
@@ -240,38 +240,59 @@ _NOISE_COMMIT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_ADDED_PREFIX_RE = re.compile(
+    r"^(?:feat(?:\([^)]*\))?:|add:|añad[eo]|agreg[ao]|nuev[oa]|implement[ao]|habilit[ao])\s*",
+    re.IGNORECASE,
+)
+_FIXED_PREFIX_RE = re.compile(
+    r"^(?:fix(?:\([^)]*\))?:|bugfix:|hotfix:|corrig[eo]|arregl[ao]|repar[ao]|solucion[ao]|resuelv[eo])\s*",
+    re.IGNORECASE,
+)
+
 _DIFF_FEATURE_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (
         ("upload_to_buzzheavier", "on_progress"),
-        "📊 Progreso en vivo (%, velocidad y ETA) al subir archivos >2GB a Buzzheavier y GoFile",
+        "✨ **Añadido:** Progreso en vivo al subir >2GB a Buzzheavier y GoFile",
     ),
     (
         ("save_to_server", "register_workspace_ttl"),
-        "💾 Opción para guardar descargas/compresiones en el servidor (/ls) con auto-borrado a las 48h",
+        "✨ **Añadido:** Guardado en servidor (/ls) con auto-borrado a las 48h",
     ),
     (
         ("format_compucali_ficha_caption", "safe_send_photo_card"),
-        "🖼️ Ficha completa con póster, título original, idioma, géneros y sinopsis al seleccionar títulos",
+        "✨ **Añadido:** Ficha con póster, idioma y sinopsis al elegir título",
     ),
     (
         ("download_gofile_via_browser", "download_via_browser_click", "BrowserDownloadRequiredError"),
-        "🌐 Respaldo automático vía Chromium para enlaces de GoFile (429), MegaUp y Transfer.it",
+        "🔧 **Corregido:** Respaldo automático con Chromium ante bloqueos en GoFile, MegaUp y Transfer.it",
     ),
     (
         ("_curl_cffi_hls_download",),
-        "🎞️ Descarga HLS alternativa con curl_cffi ante errores 403 en embeds",
+        "🔧 **Corregido:** Descarga HLS alternativa ante errores 403 en embeds",
     ),
     (
         ("_extract_ccv_archive_video", "www.compucalitv.com"),
-        "🗜️ Extracción automática de archivos .rar/.zip/.7z descargados desde CompucaliTV",
+        "✨ **Añadido:** Extracción automática de .rar/.zip/.7z desde CompucaliTV",
     ),
     (
         ("parse_compucalitv_catalog_route", "cmd_estrenos", "cmd_ranking"),
-        "🔥 Soporte de /estrenos, /ranking y URLs principales de CompucaliTV en cualquier chat",
+        "✨ **Añadido:** Soporte de /estrenos, /ranking y URLs de CompucaliTV",
     ),
     (
-        ("search_donghuas", "search_seriesdonghua", "search_donghualife", "search_xiansear"),
-        "🐉 Buscador por texto ampliado a las 3 webs de Donghua (SeriesDonghua, DonghuaLife y Xiansear)",
+        ("search_donghuas",),
+        "✨ **Añadido:** Buscador ampliado a las 3 webs de Donghua (SeriesDonghua, DonghuaLife y Xiansear)",
+    ),
+    (
+        ("DirectLinkStore", "cmd_seturl"),
+        "✨ **Añadido:** Enlaces HTTP directos instantáneos en /ls (streaming + 🗑️ Borrar ahora) y /seturl",
+    ),
+    (
+        ("_stream_with_browser_cookies", "_try_multirange_aiohttp"),
+        "🔧 **Corregido:** Descargas de GoFile en flujo único para evitar error 429 y HTML bloqueado",
+    ),
+    (
+        ("list_compucalitv_server_candidates", "build_server_select_keyboard", "build_secondary_server_retry_keyboard"),
+        "🔧 **Corregido / Añadido:** CompucaliTV mantiene calidad exacta, permite elegir servidor y probar respaldos al fallar",
     ),
 )
 
@@ -319,6 +340,23 @@ def _describe_changed_files(changed_files: list[str]) -> list[str]:
     return descriptions
 
 
+def _format_commit_bullet(subj: str) -> str:
+    clean_s = " ".join(subj.lstrip("-•* ").split()).strip()
+    if not clean_s:
+        return ""
+    if _FIXED_PREFIX_RE.match(clean_s):
+        body = re.sub(r"^(?:fix(?:\([^)]*\))?:|bugfix:|hotfix:)\s*", "", clean_s, flags=re.IGNORECASE).strip()
+        if body != clean_s and body:
+            return f"🔧 **Corregido:** {body[:125]}"
+        return f"🔧 {clean_s[:125]}"
+    if _ADDED_PREFIX_RE.match(clean_s):
+        body = re.sub(r"^(?:feat(?:\([^)]*\))?:|add:)\s*", "", clean_s, flags=re.IGNORECASE).strip()
+        if body != clean_s and body:
+            return f"✨ **Añadido:** {body[:125]}"
+        return f"✨ {clean_s[:125]}"
+    return f"📝 {clean_s[:125]}"
+
+
 def summarize_update_changes(
     commit_subjects: list[str] | None = None,
     changed_files: list[str] | None = None,
@@ -328,7 +366,7 @@ def summarize_update_changes(
     diff_added_text: str = "",
     commit_sha: str = "",
 ) -> str:
-    """Construye un resumen concreto y legible en español con commits, funciones tocadas y módulos."""
+    """Construye un resumen breve y claro con lo que se añadió o corrigió, sin listas extensas."""
     lines: list[str] = []
     seen_lines: set[str] = set()
 
@@ -344,57 +382,63 @@ def summarize_update_changes(
 
     clean_custom = " ".join((custom_note or "").strip().split())
     if clean_custom:
-        _add_bullet(f"📌 {clean_custom[:240]}")
+        _add_bullet(f"📌 {clean_custom[:200]}")
 
     subjects = [
         " ".join(s.strip().split())
         for s in (commit_subjects or [])
         if s and s.strip()
     ]
-    for subj in subjects[:5]:
-        clean_s = subj.lstrip("-•* ").strip()
-        if clean_s and not _NOISE_COMMIT_RE.match(clean_s):
-            _add_bullet(f"📝 {clean_s[:170]}")
+    meaningful_commits = [
+        s.lstrip("-•* ").strip()
+        for s in subjects
+        if s.lstrip("-•* ").strip() and not _NOISE_COMMIT_RE.match(s.lstrip("-•* ").strip())
+    ]
+    for subj in meaningful_commits[:3]:
+        _add_bullet(_format_commit_bullet(subj))
 
-    for body in (commit_bodies or [])[:4]:
-        for raw_ln in str(body or "").splitlines():
-            clean_ln = " ".join(raw_ln.lstrip("-•* ").split()).strip()
-            if (
-                len(clean_ln) >= 8
-                and not _NOISE_COMMIT_RE.match(clean_ln)
-                and not clean_ln.lower().startswith(("signed-off-by:", "co-authored-by:"))
-            ):
-                _add_bullet(f"▪ {clean_ln[:170]}")
-            if len(lines) >= 6:
-                break
+    diff_hls = _extract_diff_highlights(diff_added_text)
+    for hl in diff_hls[:4]:
+        _add_bullet(hl)
         if len(lines) >= 6:
             break
 
-    for hl in _extract_diff_highlights(diff_added_text):
-        _add_bullet(hl)
-        if len(lines) >= 8:
-            break
+    # Solo usar cuerpo de commit si no tuvimos ni commits claros ni cambios detectados en el diff
+    if not meaningful_commits and not diff_hls:
+        for body in (commit_bodies or [])[:2]:
+            for raw_ln in str(body or "").splitlines():
+                clean_ln = " ".join(raw_ln.lstrip("-•* ").split()).strip()
+                if (
+                    10 <= len(clean_ln) <= 130
+                    and not _NOISE_COMMIT_RE.match(clean_ln)
+                    and not clean_ln.lower().startswith(("signed-off-by:", "co-authored-by:"))
+                ):
+                    _add_bullet(_format_commit_bullet(clean_ln))
+                if len(lines) >= 3:
+                    break
+            if len(lines) >= 3:
+                break
 
-    file_descs = _describe_changed_files(changed_files or [])
-    for fd in file_descs:
-        _add_bullet(fd)
-        if len(lines) >= 8:
-            break
+    # Si aún no hay resumen específico (ej. actualización vía ZIP o commit genérico), indicar áreas tocadas
+    if not meaningful_commits and not diff_hls and len(lines) < 2:
+        for fd in _describe_changed_files(changed_files or [])[:3]:
+            _add_bullet(fd)
 
     files_clean = sorted({f.replace("\\", "/").strip().lstrip("./") for f in (changed_files or []) if f and f.strip()})
-    if files_clean:
-        short_names = [Path(f).name for f in files_clean if not f.startswith("tests/")][:6]
-        if not short_names:
-            short_names = [Path(f).name for f in files_clean][:6]
-        extra_cnt = max(0, len(files_clean) - len(short_names))
-        more = f" (+{extra_cnt} más)" if extra_cnt > 0 else ""
-        sha_tag = f" · `{commit_sha[:7]}`" if commit_sha else ""
-        _add_bullet(f"📦 Archivos ({len(files_clean)}{sha_tag}): {', '.join(short_names)}{more}")
+    if files_clean or commit_sha:
+        prod_files = [f for f in files_clean if not f.startswith("tests/") and "/tests/" not in f]
+        sample_names = [Path(f).name for f in (prod_files or files_clean)[:3]]
+        extra_cnt = max(0, len(files_clean) - len(sample_names))
+        more = f" +{extra_cnt}" if extra_cnt > 0 else ""
+        names_part = f" ({', '.join(sample_names)}{more})" if sample_names else ""
+        sha_part = f" `{commit_sha[:7]}` ·" if commit_sha else ""
+        count_part = f" {len(files_clean)} archivo(s)" if files_clean else ""
+        _add_bullet(f"📌 Versión{sha_part}{count_part}{names_part}".strip())
 
     if not lines:
-        _add_bullet("🔧 Sincronización de mantenimiento desde GitHub")
+        _add_bullet("🔧 Correcciones generales y sincronización desde GitHub")
 
-    return "\n".join(lines[:9])
+    return "\n".join(lines[:7])
 
 
 def format_update_channel_announcement(summary_text: str) -> str:
@@ -429,12 +473,14 @@ async def _collect_git_diff_added(repo_dir: Path, before_sha: str, after_sha: st
         c_ok, _, _ = await _run_git(repo_dir, "cat-file", "-t", before_sha)
         if c_ok == 0:
             code, diff_out, _ = await _run_git(
-                repo_dir, "diff", "-U0", "--no-color", before_sha, after_sha, "--", "*.py"
+                repo_dir, "diff", "-U0", "--no-color", before_sha, after_sha, "--", "*.py", ":!*/tests/*", ":!tests/*"
             )
             if code == 0 and diff_out:
                 added = [ln[1:] for ln in diff_out.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
                 return "\n".join(added)[:20_000]
-    code_show, show_out, _ = await _run_git(repo_dir, "show", "--pretty=", "-U0", "--no-color", after_sha, "--", "*.py")
+    code_show, show_out, _ = await _run_git(
+        repo_dir, "show", "--pretty=", "-U0", "--no-color", after_sha, "--", "*.py", ":!*/tests/*", ":!tests/*"
+    )
     if code_show == 0 and show_out:
         added = [ln[1:] for ln in show_out.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
         return "\n".join(added)[:20_000]
