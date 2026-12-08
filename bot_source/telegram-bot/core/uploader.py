@@ -3005,15 +3005,11 @@ async def download_from_url(
                 ext_dir = dest_dir / "arc_ext"
                 shutil.rmtree(ext_dir, ignore_errors=True)
                 ext_dir.mkdir(parents=True, exist_ok=True)
-                for pwd in (None, "www.compucalitv.com", "compucalitv.tv", "compucalitv.com"):
+                for pwd in (None, "www.compucalitv.com", "compucalitv.tv", "compucalitv.com", "compucalitv", "www.compucalitv"):
                     try:
-                        extracted = await extract_archive(arc_path, ext_dir, bin_dir, password=pwd)
-                        videos = [p for p in extracted if is_video_file(p) and p.is_file() and p.stat().st_size > 0]
-                        if not videos:
-                            videos = [
-                                p for p in extracted
-                                if p.is_file() and p.suffix.lower() in _VIDEO_OR_AUDIO_EXTS and p.stat().st_size > 0
-                            ]
+                        await extract_archive(arc_path, ext_dir, bin_dir, password=pwd)
+                        all_files = [p for p in ext_dir.rglob("*") if p.is_file() and p.stat().st_size > 0]
+                        videos = [p for p in all_files if is_video_file(p) or p.suffix.lower() in _VIDEO_OR_AUDIO_EXTS]
                         if videos:
                             best_vid = max(videos, key=lambda p: p.stat().st_size)
                             target_vid = dest_dir / best_vid.name

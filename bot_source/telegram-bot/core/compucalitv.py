@@ -15,7 +15,7 @@ from urllib.parse import unquote, urlencode, urlparse
 import aiohttp
 
 from core.ffmpeg_bootstrap import has_curl_cffi
-from core.host_extractors import identify_file_host, sort_urls_by_host_health
+from core.host_extractors import identify_file_host, is_host_cooling_down, sort_urls_by_host_health
 from core.web_sniffer import _validate_external_url
 
 logger = logging.getLogger("hydrocompress.compucalitv")
