@@ -1838,6 +1838,7 @@ def register_user_handlers(
             with contextlib.suppress(Exception):
                 resolved_srv_cands = list_compucalitv_server_candidates(resolved_ccv_post)
 
+        parent_series_url = str(getattr(resolved_ccv_post, "series_url", "") or "").strip() if resolved_ccv_post else ""
         pending_urls[job_id] = {
             "user_id": user_id,
             "user_label": user_label,
@@ -1858,6 +1859,7 @@ def register_user_handlers(
             "audio_lang": default_audio_lang,
             "qualities": list(probe.qualities),
             "ccv_post": resolved_ccv_post,
+            "parent_series_url": parent_series_url,
             "server_candidates": resolved_srv_cands,
             "options": opts,
             "save_to_server": False,
@@ -1912,6 +1914,7 @@ def register_user_handlers(
             split_parts_mb=getattr(opts, "split_parts_mb", 0),
             save_to_server=False,
             show_save_option=True,
+            has_parent_series=bool(parent_series_url),
         )
         show_ficha = (
             is_compucalitv_url(url)
@@ -2736,6 +2739,24 @@ def register_user_handlers(
             await query.answer()
             return
 
+        if action == "series":
+            parent_url = str(ctx.get("parent_series_url") or "").strip()
+            if not parent_url:
+                await query.answer("Serie principal no disponible.", show_alert=True)
+                return
+            pending_urls.pop(job_id, None)
+            await query.answer("Abriendo serie completa...")
+            await _analyze_and_present_url(
+                query.message,
+                parent_url,
+                ctx["user_id"],
+                ctx["user_label"],
+                ctx["chat_id"],
+                ctx["options"],
+                wait_msg=query.message,
+            )
+            return
+
         if action == "alang":
             chosen_lang = parts[3].strip() if len(parts) > 3 else ""
             ctx["audio_lang"] = chosen_lang
@@ -3005,6 +3026,7 @@ def register_user_handlers(
                 split_parts_mb=getattr(ctx["options"], "split_parts_mb", 0),
                 save_to_server=bool(ctx.get("save_to_server")),
                 show_save_option=True,
+                has_parent_series=bool(ctx.get("parent_series_url")),
             )
             await safe_edit_panel(query.message, card_text, reply_markup=back_kb)
             await query.answer("Elige otra calidad.")
@@ -3497,7 +3519,20 @@ def register_user_handlers(
             return
 
         if action == "srv":
-            prov_cycle = ("", "pixeldrain", "gofile", "mediafire", "mega", "embed")
+            prov_cycle = (
+                "",
+                "pixeldrain",
+                "gofile",
+                "mediafire",
+                "mega",
+                "megaup",
+                "1fichier",
+                "buzzheavier",
+                "krakenfiles",
+                "transfer",
+                "embed",
+                "magnet",
+            )
             cur_prov = str(ctx.get("preferred_provider") or "").lower()
             nxt_idx = (prov_cycle.index(cur_prov) + 1) % len(prov_cycle) if cur_prov in prov_cycle else 0
             nxt_prov = prov_cycle[nxt_idx]

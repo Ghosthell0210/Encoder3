@@ -66,6 +66,7 @@ class WebSniffResult:
     cookies_header: str = ""
     page_html: str = ""
     raw_links: list[tuple[str, str]] = field(default_factory=list)
+    media_headers: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 def write_netscape_cookies(cookies: list[dict[str, Any]], dest: Path) -> Path | None:
@@ -610,12 +611,13 @@ async def sniff_web_media(
     captured_media: list[str] = []
     captured_embeds: list[str] = []
     captured_headers: dict[str, str] = {"Referer": url, "Origin": origin_url, "User-Agent": ua_str}
+    captured_media_headers: dict[str, dict[str, str]] = {}
     captured_cookies: list[dict[str, Any]] = []
     title = ""
     page_html = ""
     raw_links: list[tuple[str, str]] = []
 
-    def _add_media(cand_url: str, hdrs: dict[str, str] | None = None) -> None:
+    def _add_media(cand_url: str, hdrs: dict[str, str] | None = None, frame_url: str = "") -> None:
         clean_u = (cand_url or "").strip()
         if not clean_u.startswith(("http://", "https://")):
             return
@@ -625,13 +627,24 @@ async def sniff_web_media(
             return
         if clean_u not in captured_media:
             captured_media.append(clean_u)
+        per_url_hdrs: dict[str, str] = captured_media_headers.setdefault(clean_u, {})
         if hdrs:
-            if hdrs.get("user-agent"):
-                captured_headers["User-Agent"] = hdrs["user-agent"]
-            if hdrs.get("referer"):
-                captured_headers["Referer"] = hdrs["referer"]
-            if hdrs.get("origin"):
-                captured_headers["Origin"] = hdrs["origin"]
+            hdrs_l = {str(k).lower(): str(v) for k, v in hdrs.items() if v}
+            if hdrs_l.get("user-agent"):
+                captured_headers["User-Agent"] = hdrs_l["user-agent"]
+                per_url_hdrs["User-Agent"] = hdrs_l["user-agent"]
+            if hdrs_l.get("referer"):
+                captured_headers["Referer"] = hdrs_l["referer"]
+                per_url_hdrs["Referer"] = hdrs_l["referer"]
+            if hdrs_l.get("origin"):
+                captured_headers["Origin"] = hdrs_l["origin"]
+                per_url_hdrs["Origin"] = hdrs_l["origin"]
+        if frame_url and frame_url.startswith(("http://", "https://")):
+            pf = urlparse(frame_url)
+            if "Referer" not in per_url_hdrs:
+                per_url_hdrs["Referer"] = frame_url
+            if "Origin" not in per_url_hdrs and pf.scheme and pf.netloc:
+                per_url_hdrs["Origin"] = f"{pf.scheme}://{pf.netloc}"
 
     def _add_embed(cand_url: str) -> None:
         clean_u = (cand_url or "").strip()
@@ -694,13 +707,16 @@ async def sniff_web_media(
                         return { urls, embeds, anchors };
                     }"""
                 )
+                frame_u = ""
+                with contextlib.suppress(Exception):
+                    frame_u = str(frame.url or "")
                 for u in dom_sources.get("urls") or []:
                     if _is_candidate_media_url(str(u)):
-                        _add_media(str(u))
+                        _add_media(str(u), frame_url=frame_u)
                 for eu in dom_sources.get("embeds") or []:
                     su = str(eu)
                     if _is_candidate_media_url(su):
-                        _add_media(su)
+                        _add_media(su, frame_url=frame_u)
                     else:
                         _add_embed(su)
                 for href, txt in dom_sources.get("anchors") or []:
@@ -781,9 +797,31 @@ async def sniff_web_media(
                 if missing_libs:
                     diag = f"{diag} | libs_faltantes={','.join(missing_libs[:8])}"
                 raise RuntimeError(f"Error lanzando Chromium: {diag[:420]}") from launch_exc
+            _blocked_res_types = frozenset({"image", "font", "texttrack", "manifest", "imageset"})
+            _blocked_ad_hosts = (
+                "doubleclick.net",
+                "googlesyndication.com",
+                "googletagmanager.com",
+                "google-analytics.com",
+                "histats.com",
+                "popads.net",
+                "popcash.net",
+                "exoclick.com",
+                "adsterra",
+                "propellerads",
+                "mc.yandex.ru",
+                "connect.facebook.net",
+                "adservice.google.",
+            )
             try:
                 async def _ssrf_route_guard(route: Any) -> None:
-                    req_url = str(route.request.url or "")
+                    req = route.request
+                    req_url = str(req.url or "")
+                    low_req = req_url.lower()
+                    rtype = str(getattr(req, "resource_type", "") or "").lower()
+                    if rtype in _blocked_res_types or any(ad_h in low_req for ad_h in _blocked_ad_hosts):
+                        await route.abort()
+                        return
                     if req_url.startswith(("http://", "https://")):
                         try:
                             _validate_external_url(req_url)
@@ -825,7 +863,10 @@ async def sniff_web_media(
                 def _on_req(req: Any) -> None:
                     r_url = str(req.url)
                     if _is_candidate_media_url(r_url):
-                        _add_media(r_url, req.headers or {})
+                        frame_u = ""
+                        with contextlib.suppress(Exception):
+                            frame_u = str(req.frame.url or "")
+                        _add_media(r_url, req.headers or {}, frame_url=frame_u)
 
                 async def _on_resp(resp: Any) -> None:
                     r_url = str(resp.url)
@@ -833,7 +874,10 @@ async def sniff_web_media(
                     ctype = hdrs.get("content-type", "")
                     if resp.status < 400 and _is_candidate_media_url(r_url, ctype):
                         req_hdrs = getattr(resp.request, "headers", None) or {}
-                        _add_media(r_url, req_hdrs)
+                        frame_u = ""
+                        with contextlib.suppress(Exception):
+                            frame_u = str(resp.request.frame.url or "")
+                        _add_media(r_url, req_hdrs, frame_url=frame_u)
                         return
                     if 200 <= resp.status < 300 and any(k in ctype.lower() for k in ("json", "javascript", "text/html")):
                         try:
@@ -885,11 +929,21 @@ async def sniff_web_media(
                         f"No se pudo acceder a {url} tras probar espejos alternativos ({err_detail}). "
                         f"Es posible que la página esté temporalmente caída o requiera DNS alternativo."
                     ) from last_nav_exc
-                await asyncio.sleep(3.5)
+                async def _wait_media_slice(max_sec: float) -> None:
+                    deadline = time.monotonic() + max_sec
+                    while True:
+                        if not expand_series_dom and _has_hd_or_master_media(captured_media):
+                            return
+                        rem_w = deadline - time.monotonic()
+                        if rem_w <= 0:
+                            return
+                        await asyncio.sleep(min(0.25, rem_w))
+
+                await _wait_media_slice(3.5)
                 with contextlib.suppress(Exception):
                     cur_t = (await page.title() or "").lower()
                     if any(k in cur_t for k in ("just a moment", "un momento", "attention required", "cloudflare")):
-                        await asyncio.sleep(5.0)
+                        await asyncio.sleep(4.5)
                 await _collect_dom_from_frames()
 
                 if expand_series_dom:
@@ -993,7 +1047,7 @@ async def sniff_web_media(
                                         continue
                                     await tab_el.click(timeout=1500, force=True)
                                     clicked_tabs += 1
-                                    await asyncio.sleep(1.8)
+                                    await _wait_media_slice(1.6)
                                     await _collect_dom_from_frames()
                                 except Exception:
                                     logger.warning("Error pulsando pestaña de servidor en sniffer", exc_info=True)
@@ -1026,11 +1080,11 @@ async def sniff_web_media(
                                         if in_ignored:
                                             continue
                                         await loc.click(timeout=1500, force=True)
-                                        await asyncio.sleep(1.5)
+                                        await _wait_media_slice(1.5)
                                         if not _has_hd_or_master_media(captured_media):
                                             with contextlib.suppress(Exception):
                                                 await loc.click(timeout=1200, force=True)
-                                            await asyncio.sleep(1.5)
+                                            await _wait_media_slice(1.5)
                                         if _has_hd_or_master_media(captured_media):
                                             break
                                 except Exception:
@@ -1096,4 +1150,5 @@ async def sniff_web_media(
         cookies_header=cookies_hdr,
         page_html=page_html,
         raw_links=list(dict.fromkeys(raw_links)),
+        media_headers=captured_media_headers,
     )

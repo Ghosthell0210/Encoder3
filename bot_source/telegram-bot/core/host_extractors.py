@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import time
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -126,14 +127,75 @@ def identify_file_host(url: str) -> str | None:
     return None
 
 
+_SHARED_AIOHTTP_SESSIONS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, aiohttp.ClientSession] = weakref.WeakKeyDictionary()
+_SHARED_CURL_SESSIONS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
+
+
+def _is_real_aiohttp_client_session() -> bool:
+    cls = getattr(aiohttp, "ClientSession", None)
+    return bool(cls is not None and getattr(cls, "__module__", "").startswith("aiohttp"))
+
+
+async def _get_shared_aiohttp_session() -> aiohttp.ClientSession | None:
+    if not _is_real_aiohttp_client_session():
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    sess = _SHARED_AIOHTTP_SESSIONS.get(loop)
+    if sess is not None and not getattr(sess, "closed", True):
+        return sess
+    connector = aiohttp.TCPConnector(limit=16, ttl_dns_cache=300) if hasattr(aiohttp, "TCPConnector") else None
+    sess_kw: dict[str, Any] = {"timeout": aiohttp.ClientTimeout(total=25)}
+    if connector is not None:
+        sess_kw["connector"] = connector
+    sess = aiohttp.ClientSession(**sess_kw)
+    _SHARED_AIOHTTP_SESSIONS[loop] = sess
+    return sess
+
+
+async def _get_shared_curl_session() -> Any | None:
+    if not has_curl_cffi():
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    sess = _SHARED_CURL_SESSIONS.get(loop)
+    if sess is not None and not getattr(sess, "_closed", False):
+        return sess
+    from curl_cffi.requests import AsyncSession
+
+    sess = AsyncSession(impersonate="chrome", timeout=25)
+    _SHARED_CURL_SESSIONS[loop] = sess
+    return sess
+
+
+async def close_shared_host_sessions() -> None:
+    for loop in list(_SHARED_AIOHTTP_SESSIONS.keys()):
+        sess = _SHARED_AIOHTTP_SESSIONS.pop(loop, None)
+        if sess is not None and not getattr(sess, "closed", True):
+            with contextlib.suppress(Exception):
+                await sess.close()
+    for loop in list(_SHARED_CURL_SESSIONS.keys()):
+        sess = _SHARED_CURL_SESSIONS.pop(loop, None)
+        if sess is not None:
+            with contextlib.suppress(Exception):
+                await sess.close()
+
+
 async def _http_get_text(url: str, headers: dict[str, str] | None = None) -> tuple[int, str, dict[str, str], str]:
     hdrs = {"User-Agent": _UA, **(headers or {})}
+    if "Cookie" not in hdrs and "cookie" not in hdrs:
+        cookie_hdr = net_guard.get_cookies_for_url(url)
+        if cookie_hdr:
+            hdrs["Cookie"] = cookie_hdr
     active_proxy = net_guard.get_active_proxy(url)
     if has_curl_cffi():
         try:
-            from curl_cffi.requests import AsyncSession
-
-            async with AsyncSession(impersonate="chrome", timeout=25) as sess:
+            sess = await _get_shared_curl_session()
+            if sess is not None:
                 req_kw: dict = {"headers": hdrs, "allow_redirects": True}
                 if active_proxy:
                     req_kw["proxy"] = active_proxy
@@ -147,24 +209,32 @@ async def _http_get_text(url: str, headers: dict[str, str] | None = None) -> tup
         if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
         else None
     )
+    get_kw: dict = {"headers": hdrs, "allow_redirects": True}
+    if aiohttp_proxy:
+        get_kw["proxy"] = aiohttp_proxy
+    shared_sess = await _get_shared_aiohttp_session()
+    if shared_sess is not None:
+        async with shared_sess.get(url, **get_kw) as resp:
+            text = await resp.text(errors="replace")
+            return resp.status, text, {k.lower(): v for k, v in resp.headers.items()}, str(resp.url)
     timeout = aiohttp.ClientTimeout(total=25)
     async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
-        get_kw: dict = {"allow_redirects": True}
-        if aiohttp_proxy:
-            get_kw["proxy"] = aiohttp_proxy
-        async with sess.get(url, **get_kw) as resp:
+        async with sess.get(url, allow_redirects=True, **({"proxy": aiohttp_proxy} if aiohttp_proxy else {})) as resp:
             text = await resp.text(errors="replace")
             return resp.status, text, {k.lower(): v for k, v in resp.headers.items()}, str(resp.url)
 
 
 async def _http_post_json(url: str, headers: dict[str, str] | None = None) -> dict:
     hdrs = {"User-Agent": _UA, **(headers or {})}
+    if "Cookie" not in hdrs and "cookie" not in hdrs:
+        cookie_hdr = net_guard.get_cookies_for_url(url)
+        if cookie_hdr:
+            hdrs["Cookie"] = cookie_hdr
     active_proxy = net_guard.get_active_proxy(url)
     if has_curl_cffi():
         try:
-            from curl_cffi.requests import AsyncSession
-
-            async with AsyncSession(impersonate="chrome", timeout=20) as sess:
+            sess = await _get_shared_curl_session()
+            if sess is not None:
                 req_kw: dict = {"headers": hdrs}
                 if active_proxy:
                     req_kw["proxy"] = active_proxy
@@ -178,13 +248,62 @@ async def _http_post_json(url: str, headers: dict[str, str] | None = None) -> di
         if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
         else None
     )
+    post_kw: dict = {"headers": hdrs}
+    if aiohttp_proxy:
+        post_kw["proxy"] = aiohttp_proxy
+    shared_sess = await _get_shared_aiohttp_session()
+    if shared_sess is not None:
+        async with shared_sess.post(url, **post_kw) as resp:
+            return await resp.json(content_type=None)
     timeout = aiohttp.ClientTimeout(total=20)
     async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
-        post_kw: dict = {}
-        if aiohttp_proxy:
-            post_kw["proxy"] = aiohttp_proxy
-        async with sess.post(url, **post_kw) as resp:
+        async with sess.post(url, **({"proxy": aiohttp_proxy} if aiohttp_proxy else {})) as resp:
             return await resp.json(content_type=None)
+
+
+async def _http_post_form_text(
+    url: str,
+    data: dict[str, str],
+    headers: dict[str, str] | None = None,
+    *,
+    allow_redirects: bool = False,
+) -> tuple[int, str, dict[str, str], str]:
+    hdrs = {"User-Agent": _UA, **(headers or {})}
+    if "Cookie" not in hdrs and "cookie" not in hdrs:
+        cookie_hdr = net_guard.get_cookies_for_url(url)
+        if cookie_hdr:
+            hdrs["Cookie"] = cookie_hdr
+    active_proxy = net_guard.get_active_proxy(url)
+    if has_curl_cffi():
+        try:
+            sess = await _get_shared_curl_session()
+            if sess is not None:
+                req_kw: dict = {"headers": hdrs, "data": data, "allow_redirects": allow_redirects}
+                if active_proxy:
+                    req_kw["proxy"] = active_proxy
+                resp = await sess.post(url, **req_kw)
+                return resp.status_code, resp.text, {k.lower(): v for k, v in resp.headers.items()}, str(resp.url)
+        except Exception as exc:
+            logger.debug("curl_cffi POST form fallback a aiohttp en %s: %s", url[:60], exc)
+
+    aiohttp_proxy = (
+        active_proxy
+        if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
+        else None
+    )
+    post_kw: dict = {"headers": hdrs, "data": data, "allow_redirects": allow_redirects}
+    if aiohttp_proxy:
+        post_kw["proxy"] = aiohttp_proxy
+    shared_sess = await _get_shared_aiohttp_session()
+    if shared_sess is not None:
+        async with shared_sess.post(url, **post_kw) as resp:
+            text = await resp.text(errors="replace")
+            return resp.status, text, {k.lower(): v for k, v in resp.headers.items()}, str(resp.url)
+    timeout = aiohttp.ClientTimeout(total=25)
+    async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
+        async with sess.post(url, data=data, allow_redirects=allow_redirects, **({"proxy": aiohttp_proxy} if aiohttp_proxy else {})) as resp:
+            text = await resp.text(errors="replace")
+            return resp.status, text, {k.lower(): v for k, v in resp.headers.items()}, str(resp.url)
 
 
 async def _extract_mediafire(url: str) -> ExtractedHostLink:
@@ -551,6 +670,31 @@ async def _gofile_list(content_id: str) -> tuple[str, list[ExtractedHostLink]]:
     return title, out
 
 
+def _pick_primary_gofile_item(items: list[ExtractedHostLink]) -> ExtractedHostLink:
+    if len(items) <= 1:
+        return items[0]
+    vid_exts = (".mp4", ".mkv", ".avi", ".mov", ".webm", ".m4v", ".ts")
+    arc_exts = (".rar", ".zip", ".7z")
+    junk_exts = (".nfo", ".txt", ".srt", ".ass", ".vtt", ".jpg", ".jpeg", ".png", ".url", ".md5", ".sfv")
+
+    def _score(it: ExtractedHostLink) -> tuple[int, int, int]:
+        name_l = (it.filename or "").lower()
+        is_sample = "sample" in name_l or "trailer" in name_l or "muestra" in name_l
+        if name_l.endswith(vid_exts) and not is_sample:
+            tier = 4
+        elif re.search(r"(?:part0*1\.rar|\.001$)", name_l) or (name_l.endswith(arc_exts) and not re.search(r"part0*[2-9]|part\d{2,}|\.\d{3}$", name_l)):
+            tier = 3
+        elif name_l.endswith(vid_exts):
+            tier = 2
+        elif not name_l.endswith(junk_exts):
+            tier = 1
+        else:
+            tier = 0
+        return (tier, int(it.size_bytes or 0), -len(name_l))
+
+    return max(items, key=_score)
+
+
 async def _extract_gofile(url: str) -> ExtractedHostLink:
     parsed = urlparse(url)
     path = parsed.path or ""
@@ -580,7 +724,9 @@ async def _extract_gofile(url: str) -> ExtractedHostLink:
                 return it
         raise GofileError("El archivo indicado ya no está en la carpeta de GoFile.")
     if len(items) > 1:
-        logger.warning("GoFile %s contiene %d archivos; se usa el primero.", content_id, len(items))
+        picked = _pick_primary_gofile_item(items)
+        logger.warning("GoFile %s contiene %d archivos; seleccionado principal '%s'.", content_id, len(items), picked.filename)
+        return picked
     return items[0]
 
 
@@ -588,19 +734,27 @@ async def _extract_buzzheavier(url: str) -> ExtractedHostLink:
     clean = url.rstrip("/")
     dl_endpoint = clean if clean.endswith("/download") else f"{clean}/download"
     status, html, hdrs, final_url = await _http_get_text(dl_endpoint, headers={"Referer": clean, "HX-Request": "true"})
+    if status >= 400:
+        raise HostLinkError(f"Buzzheavier devolvió HTTP {status}.")
+    low = (html or "").lower()
+    if "file not found" in low or "has been removed" in low or "not found" in low[:500]:
+        raise HostLinkError("Buzzheavier: el archivo no existe o fue eliminado (404).")
     hx_redirect = hdrs.get("hx-redirect") or hdrs.get("location")
     if hx_redirect:
         direct = urljoin(final_url, hx_redirect)
         fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "buzzheavier_video.mp4"
         return ExtractedHostLink(host="buzzheavier", direct_url=direct, filename=fname, headers={"Referer": clean})
-    m = re.search(r'href="(https?://[^"]+/dl/[^"]+)"', html)
-    if m:
-        direct = m.group(1)
-        fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "buzzheavier_video.mp4"
-        return ExtractedHostLink(host="buzzheavier", direct_url=direct, filename=fname, headers={"Referer": clean})
-    if status < 400:
-        return ExtractedHostLink(host="buzzheavier", direct_url=final_url, filename="buzzheavier_video.mp4")
-    raise RuntimeError(f"Buzzheavier devolvió HTTP {status}.")
+    for pat in (
+        r'href="(https?://[^"]+/dl/[^"]+)"',
+        r'window\.open\(\s*["\'](https?://[^"\']+/dl/[^"\']+)["\']',
+        r'(https?://(?:[a-z0-9-]+\.)?(?:buzzheavier\.com|bzzhr\.co|fuckingfast\.(?:net|co))/dl/[^"\'\s<>]+)',
+    ):
+        m = re.search(pat, html, re.IGNORECASE)
+        if m:
+            direct = html_lib.unescape(m.group(1))
+            fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "buzzheavier_video.mp4"
+            return ExtractedHostLink(host="buzzheavier", direct_url=direct, filename=fname, headers={"Referer": clean})
+    raise BrowserDownloadRequiredError("Buzzheavier requiere navegador Chromium para obtener el enlace directo.")
 
 
 async def _extract_gdrive(url: str) -> ExtractedHostLink:
@@ -632,32 +786,48 @@ async def _extract_dropbox(url: str) -> ExtractedHostLink:
 
 
 async def _extract_krakenfiles(url: str) -> ExtractedHostLink:
-    _, html, _, final_url = await _http_get_text(url)
+    status, html, _, final_url = await _http_get_text(url)
+    if status >= 400:
+        raise HostLinkError(f"Krakenfiles devolvió HTTP {status}.")
+    low = (html or "").lower()
+    if "file not found" in low or "file has been deleted" in low:
+        raise HostLinkError("Krakenfiles: el archivo no existe o fue eliminado (404).")
     m_token = re.search(r'name="token"\s+value="([^"]+)"', html)
     m_action = re.search(r'action="(https?://[^"]*krakenfiles\.com/download/[^"]+)"', html)
     if not m_token or not m_action:
-        raise RuntimeError("No se pudo resolver el enlace de Krakenfiles.")
-    timeout = aiohttp.ClientTimeout(total=20)
-    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": _UA, "Referer": final_url}) as sess:
-        async with sess.post(m_action.group(1), data={"token": m_token.group(1)}) as resp:
-            data = await resp.json(content_type=None)
-            direct = str(data.get("url") or "")
-            if not direct:
-                raise RuntimeError("Krakenfiles no devolvió URL de descarga.")
-            return ExtractedHostLink(host="krakenfiles", direct_url=direct, filename="kraken_video.mp4")
+        if "just a moment" in low or "cf-browser-verification" in low or status in (403, 429, 503):
+            raise BrowserDownloadRequiredError("Krakenfiles bloqueó la petición; intentando descarga con Chromium.")
+        raise BrowserDownloadRequiredError("Krakenfiles requiere navegador Chromium para resolver el formulario de descarga.")
+    _, post_text, _, _ = await _http_post_form_text(
+        m_action.group(1),
+        {"token": m_token.group(1)},
+        headers={"Referer": final_url, "X-Requested-With": "XMLHttpRequest"},
+        allow_redirects=True,
+    )
+    try:
+        data = json.loads(post_text or "{}")
+    except ValueError:
+        data = {}
+    direct = str(data.get("url") or "") if isinstance(data, dict) else ""
+    if not direct:
+        raise BrowserDownloadRequiredError("Krakenfiles no devolvió URL directa por API; intentando con Chromium.")
+    fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "kraken_video.mp4"
+    return ExtractedHostLink(host="krakenfiles", direct_url=direct, filename=fname, headers={"Referer": final_url})
 
 
 async def _extract_1fichier(url: str) -> ExtractedHostLink:
     status, html, _, final_url = await _http_get_text(url)
+    low = (html or "").lower()
+    if status in (403, 429, 503) and ("just a moment" in low or "cf-browser-verification" in low):
+        raise BrowserDownloadRequiredError(f"1Fichier devolvió desafío Cloudflare HTTP {status}; intentando con Chromium.")
     if status >= 400:
-        raise RuntimeError(f"1Fichier devolvió HTTP {status}.")
-    low = html.lower()
+        raise HostLinkError(f"1Fichier devolvió HTTP {status}.")
     if "accés restreint" in low or "access restricted" in low or "professional infrastructure" in low or "vpn/proxy" in low:
         raise HostLinkError("1Fichier bloquea la IP del servidor (hosting/VPS).")
     if "the requested file could not be found" in low or "le fichier demandé n'existe pas" in low:
-        raise RuntimeError("El archivo solicitado no existe en 1Fichier.")
+        raise HostLinkError("El archivo solicitado no existe en 1Fichier.")
     if "password" in low and 'name="pass"' in low:
-        raise RuntimeError("El enlace de 1Fichier está protegido con contraseña.")
+        raise HostLinkError("El enlace de 1Fichier está protegido con contraseña.")
 
     direct_re = re.compile(r'href="(https?://[a-z0-9-]+\.1fichier\.com/[^"]+)"', re.IGNORECASE)
     m_direct = direct_re.search(html)
@@ -681,24 +851,26 @@ async def _extract_1fichier(url: str) -> ExtractedHostLink:
 
     m_action = re.search(r'<form[^>]+action="([^"]+)"', html, re.IGNORECASE)
     post_url = urljoin(final_url, m_action.group(1)) if m_action else final_url
-    timeout = aiohttp.ClientTimeout(total=25)
-    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": _UA, "Referer": final_url}) as sess:
-        async with sess.post(post_url, data=form_data, allow_redirects=False) as resp:
-            loc = resp.headers.get("Location")
-            if loc and "1fichier.com" in loc:
-                direct = urljoin(final_url, loc)
-                fname = fname or unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "1fichier_file"
-                return ExtractedHostLink(host="1fichier", direct_url=direct, filename=fname, headers={"Referer": final_url})
-            post_html = await resp.text(errors="replace")
-            m_post = direct_re.search(post_html) or re.search(
-                r'class="ok\s+btn-general[^"]*"[^>]+href="([^"]+)"', post_html, re.IGNORECASE
-            )
-            if m_post:
-                direct = urljoin(final_url, m_post.group(1))
-                fname = fname or unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "1fichier_file"
-                return ExtractedHostLink(host="1fichier", direct_url=direct, filename=fname, headers={"Referer": final_url})
+    _, post_html, post_hdrs, _ = await _http_post_form_text(
+        post_url,
+        form_data,
+        headers={"Referer": final_url},
+        allow_redirects=False,
+    )
+    loc = post_hdrs.get("location") or ""
+    if loc and "1fichier.com" in loc:
+        direct = urljoin(final_url, loc)
+        fname = fname or unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "1fichier_file"
+        return ExtractedHostLink(host="1fichier", direct_url=direct, filename=fname, headers={"Referer": final_url})
+    m_post = direct_re.search(post_html) or re.search(
+        r'class="ok\s+btn-general[^"]*"[^>]+href="([^"]+)"', post_html, re.IGNORECASE
+    )
+    if m_post:
+        direct = urljoin(final_url, m_post.group(1))
+        fname = fname or unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "1fichier_file"
+        return ExtractedHostLink(host="1fichier", direct_url=direct, filename=fname, headers={"Referer": final_url})
 
-    raise RuntimeError("No se encontró el enlace directo en 1Fichier (puede requerir espera o captcha).")
+    raise BrowserDownloadRequiredError("1Fichier requiere temporizador/navegador Chromium para generar el enlace directo.")
 
 
 async def _extract_transfer_it(url: str) -> ExtractedHostLink:

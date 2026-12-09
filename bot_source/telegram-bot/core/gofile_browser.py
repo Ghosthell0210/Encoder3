@@ -493,8 +493,11 @@ async def download_via_browser_click(
     bin_dir: Path | None = None,
     cancel_event: asyncio.Event | None = None,
     timeout_sec: float = 180.0,
+    on_progress: Callable[[int, int, float], Awaitable[None]] | None = None,
 ) -> Path:
-    """Abre una página de descarga protegida por JS/temporizador (MegaUp, Transfer.it) y captura la descarga real."""
+    """Abre una página de descarga protegida por JS/temporizador (MediaFire, MegaUp, 1Fichier, Transfer.it) y captura la descarga real."""
+    from urllib.parse import unquote, urlparse
+
     safe_env = build_disk_safe_env(bin_dir)
     _register_local_site_packages(_disk_base_dir(bin_dir))
     exe = find_playwright_chromium_executable(bin_dir)
@@ -529,6 +532,10 @@ async def download_via_browser_click(
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     saved_path: Path | None = None
+    captured_download: Any = None
+    dl_started = asyncio.Event()
+    http_fail_reasons: list[str] = []
+    popup_tasks: set[asyncio.Task[Any]] = set()
 
     async with async_playwright() as p:
         try:
@@ -552,34 +559,112 @@ async def download_via_browser_click(
 
             await ctx.route("**/*", _block_heavy)
             page = await ctx.new_page()
-            dl_started = asyncio.Event()
-            page.on("download", lambda _dl: dl_started.set())
 
-            async with page.expect_download(timeout=int(max(45.0, timeout_sec) * 1000)) as dl_info:
+            def _on_popup(new_page: Any) -> None:
+                if new_page != page:
+                    t = asyncio.create_task(new_page.close())
+                    popup_tasks.add(t)
+                    t.add_done_callback(popup_tasks.discard)
+
+            ctx.on("page", _on_popup)
+
+            def _on_dl(dl_obj: Any) -> None:
+                nonlocal captured_download
+                if captured_download is None:
+                    captured_download = dl_obj
+                dl_started.set()
+
+            page.on("download", _on_dl)
+
+            def _watch_resp(resp: Any) -> None:
+                rurl = str(resp.url or "").lower()
+                st = int(getattr(resp, "status", 0) or 0)
+                if st in (401, 403, 404, 410) and any(
+                    k in rurl for k in ("download", "/dl/", "mediafire", "megaup", "1fichier", "buzzheavier", "krakenfiles", "transfer.it")
+                ):
+                    http_fail_reasons.append(f"HTTP {st}")
+
+            page.on("response", _watch_resp)
+
+            if on_progress:
                 with contextlib.suppress(Exception):
-                    await page.goto(page_url, wait_until="domcontentloaded", timeout=35_000)
+                    await on_progress(0, 0, 0.0)
 
-                # Si pasó por Cloudflare "Just a moment", darle margen para resolver antes de clickear
-                for _cf_wait in range(8):
-                    if cancel_event and cancel_event.is_set():
-                        raise GofileBrowserError("Descarga cancelada por el usuario.")
-                    if dl_started.is_set():
-                        break
-                    try:
-                        body_low = (await page.evaluate("() => (document.title + ' ' + (document.body?.innerText || '').slice(0, 600)).toLowerCase()") or "")
-                    except Exception:
-                        body_low = ""
-                    if "file removed" in body_low or "something appears to be missing" in body_low or "invalid or deleted file" in body_low:
-                        raise GofileBrowserError("El archivo fue eliminado o ya no está disponible en el servidor (404).")
-                    if "just a moment" not in body_low and "checking your browser" not in body_low:
-                        break
-                    await asyncio.sleep(1.5)
+            with contextlib.suppress(Exception):
+                await page.goto(page_url, wait_until="domcontentloaded", timeout=35_000)
 
-                # Esperar temporizadores JS (MediaFire, MegaUp ~5s, Transfer.it SPA) e intentar clicks seguros
+            # Esperar resolución Cloudflare "Just a moment" si aparece
+            for _cf_wait in range(8):
+                if cancel_event and cancel_event.is_set():
+                    raise GofileBrowserError("Descarga cancelada por el usuario.")
+                if dl_started.is_set():
+                    break
+                try:
+                    body_low = (await page.evaluate("() => (document.title + ' ' + (document.body?.innerText || '').slice(0, 600)).toLowerCase()") or "")
+                except Exception:
+                    body_low = ""
+                if (
+                    "file removed" in body_low
+                    or "something appears to be missing" in body_low
+                    or "invalid or deleted file" in body_low
+                    or "file not found" in body_low
+                    or "archivo no encontrado" in body_low
+                ):
+                    raise GofileBrowserError("El archivo fue eliminado o ya no está disponible en el servidor (404).")
+                if "just a moment" not in body_low and "checking your browser" not in body_low:
+                    break
+                await asyncio.sleep(1.5)
+
+            # Intento rápido con enlace directo extraído de DOM + cookies frescas de Chromium (con progreso real)
+            if not dl_started.is_set():
+                direct_href = ""
+                with contextlib.suppress(Exception):
+                    direct_href = str(
+                        await page.evaluate(
+                            """() => {
+                                const mf = document.querySelector('a#downloadButton, a.download_link');
+                                if (mf) {
+                                    const scr = mf.getAttribute('data-scrambled-url') || '';
+                                    if (scr) { try { const dec = atob(scr); if (dec.startsWith('http')) return dec; } catch {} }
+                                    const h = mf.getAttribute('href') || '';
+                                    if (h.startsWith('http') && !h.includes('mediafire.com/file')) return h;
+                                }
+                                const mu = document.querySelector('a.btn-free[href], a[href*="download.megaup.net"]');
+                                if (mu) {
+                                    const h = mu.getAttribute('href') || '';
+                                    if (h.startsWith('http')) return h;
+                                }
+                                return '';
+                            }"""
+                        )
+                        or ""
+                    ).strip()
+                if direct_href and direct_href.startswith(("http://", "https://")):
+                    raw_fn = unquote(urlparse(direct_href).path.rsplit("/", 1)[-1]) or "descarga_web.bin"
+                    clean_fn = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in raw_fn).strip(" .") or "descarga_web.bin"
+                    cookie_hdr = ""
+                    with contextlib.suppress(Exception):
+                        cks = await ctx.cookies()
+                        cookie_hdr = "; ".join(f"{c['name']}={c['value']}" for c in cks if c.get("name"))
+                    stream_hdrs = {"User-Agent": _UA, "Referer": page.url or page_url, "Accept": "*/*"}
+                    if cookie_hdr:
+                        stream_hdrs["Cookie"] = cookie_hdr
+                    streamed = await _stream_with_browser_cookies(
+                        direct_href,
+                        dest_dir / clean_fn,
+                        stream_hdrs,
+                        cancel_event,
+                        on_progress,
+                    )
+                    if streamed is not None:
+                        saved_path = streamed
+
+            if saved_path is None:
                 selectors = [
                     "a.btn-free",
                     "a#downloadButton",
                     "a[href*='download.megaup.net']",
+                    "a[href*='/dl/']",
                     "a[href*='download']",
                     "button:has-text('Download')",
                     "button:has-text('Descargar')",
@@ -592,7 +677,8 @@ async def download_via_browser_click(
                         raise GofileBrowserError("Descarga cancelada por el usuario.")
                     if dl_started.is_set():
                         break
-                    # En MediaFire, a veces downloadButton tiene href/data-scrambled-url bloqueado por overlay de anuncios
+                    if http_fail_reasons and attempt >= 2 and ("HTTP 404" in http_fail_reasons or "HTTP 410" in http_fail_reasons):
+                        raise GofileBrowserError(f"El servidor devolvió {http_fail_reasons[-1]} en Chromium (archivo no disponible).")
                     with contextlib.suppress(Exception):
                         mf_direct = await page.evaluate(
                             """() => {
@@ -621,20 +707,35 @@ async def download_via_browser_click(
                             pass
                     if dl_started.is_set():
                         break
+                    if on_progress and attempt % 3 == 0:
+                        with contextlib.suppress(Exception):
+                            await on_progress(0, 0, 0.0)
                     await asyncio.sleep(1.2 if attempt < 8 else 1.8)
 
-            download = await dl_info.value
-            raw_fn = (download.suggested_filename or "").strip() or "descarga_web.bin"
-            clean_fn = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in raw_fn).strip(" .") or "descarga_web.bin"
-            saved_path = dest_dir / clean_fn
-            await download.save_as(str(saved_path))
+                if not dl_started.is_set():
+                    try:
+                        await asyncio.wait_for(dl_started.wait(), timeout=max(10.0, min(35.0, float(timeout_sec) / 3.0)))
+                    except asyncio.TimeoutError:
+                        pass
+
+                if captured_download is not None:
+                    raw_fn = (captured_download.suggested_filename or "").strip() or "descarga_web.bin"
+                    clean_fn = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in raw_fn).strip(" .") or "descarga_web.bin"
+                    saved_path = dest_dir / clean_fn
+                    await captured_download.save_as(str(saved_path))
+                elif http_fail_reasons:
+                    raise GofileBrowserError(f"El servidor rechazó la descarga en Chromium ({http_fail_reasons[-1]}).")
         finally:
+            for t in list(popup_tasks):
+                t.cancel()
             with contextlib.suppress(Exception):
                 await browser.close()
 
     if saved_path is None or not saved_path.is_file() or saved_path.stat().st_size == 0:
         if saved_path is not None:
             saved_path.unlink(missing_ok=True)
+        if http_fail_reasons:
+            raise GofileBrowserError(f"Chromium no pudo descargar el archivo ({http_fail_reasons[-1]}).")
         raise GofileBrowserError("Chromium no capturó ningún archivo descargado desde el servidor.")
     head = saved_path.read_bytes()[:96].lstrip().lower()
     if head.startswith((b"<!doctype", b"<html", b"<head", b"<title", b"<?xml")):

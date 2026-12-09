@@ -170,6 +170,7 @@ class Database:
         await self._conn.execute("PRAGMA temp_store=MEMORY;")
         await self._conn.execute("PRAGMA busy_timeout=5000;")
         await self._conn.execute("PRAGMA cache_size=-4000;")
+        await self._conn.execute("PRAGMA mmap_size=67108864;")
 
         await self._conn.executescript(
             """
@@ -220,6 +221,9 @@ class Database:
                 created_at INTEGER NOT NULL
             );
 
+            CREATE INDEX IF NOT EXISTS idx_job_metrics_created
+                ON job_metrics(created_at DESC);
+
             CREATE TABLE IF NOT EXISTS watched_channels (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -249,6 +253,9 @@ class Database:
                 created_at INTEGER NOT NULL
             );
 
+            CREATE INDEX IF NOT EXISTS idx_processed_history_created
+                ON processed_history(created_at DESC);
+
             CREATE TABLE IF NOT EXISTS queue_jobs (
                 job_id TEXT PRIMARY KEY,
                 payload_json TEXT NOT NULL,
@@ -256,6 +263,9 @@ class Database:
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+
+            CREATE INDEX IF NOT EXISTS idx_queue_jobs_status
+                ON queue_jobs(status, created_at);
             """
         )
 

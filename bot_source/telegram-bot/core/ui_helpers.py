@@ -431,6 +431,7 @@ def build_url_quality_keyboard(
     split_parts_mb: int = 0,
     save_to_server: bool = False,
     show_save_option: bool = False,
+    has_parent_series: bool = False,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if is_non_video:
@@ -492,6 +493,8 @@ def build_url_quality_keyboard(
         rows.append([InlineKeyboardButton(dest_lbl, callback_data=f"urlq:dest:{job_id}")])
     if has_chapters:
         rows.append([InlineKeyboardButton("📚 Ver Capítulos Detectados", callback_data=f"chap:list:{job_id}")])
+    if has_parent_series:
+        rows.append([InlineKeyboardButton("📺 Ver serie completa", callback_data=f"urlq:series:{job_id}")])
     rows.append([InlineKeyboardButton("❌ Cancelar", callback_data=f"urlq:cancel:{job_id}")])
     return InlineKeyboardMarkup(rows)
 
@@ -505,6 +508,8 @@ _SERVER_PROVIDER_NAMES: dict[str, str] = {
     "mega": "Mega",
     "buzzheavier": "Buzzheavier",
     "1fichier": "1Fichier",
+    "krakenfiles": "KrakenFiles",
+    "transfer": "Transfer.it",
     "transferit": "Transfer.it",
     "megaup": "MegaUp",
     "embed": "Embeds",

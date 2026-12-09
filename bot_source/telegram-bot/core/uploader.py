@@ -14,6 +14,7 @@ import secrets
 import shlex
 import shutil
 import time
+import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,17 +27,23 @@ from aiohttp import web
 from config import BotConfig, normalize_public_base_url
 try:
     from core.compucalitv import (
+        extract_multipart_part_info,
         fetch_compucalitv_post,
         format_compucali_provider_label,
+        group_compucalitv_host_sources,
         is_compucalitv_url,
         list_compucalitv_server_candidates,
         rank_compucalitv_sources,
         sort_compucalitv_hosts_by_health,
     )
 except ImportError:
+    def extract_multipart_part_info(url: str, filename: str = "") -> tuple[str, int, str] | None:  # type: ignore
+        return None
     fetch_compucalitv_post = None  # type: ignore
     def format_compucali_provider_label(provider: str, url: str = "") -> str:  # type: ignore
         return provider or "Servidor"
+    def group_compucalitv_host_sources(downloads: list[Any]) -> list[tuple[Any, tuple[str, ...], int]]:  # type: ignore
+        return [(dl, (dl.url,), 1) for dl in downloads]
     def is_compucalitv_url(url: str) -> bool:  # type: ignore
         return False
     def list_compucalitv_server_candidates(*args: Any, **kwargs: Any) -> list[Any]:  # type: ignore
@@ -343,6 +350,51 @@ def _classify_direct_response(status: int, headers: Any, cur_url: str) -> tuple[
     return is_media and status < 400, clen, fname
 
 
+_SHARED_UPL_AIOHTTP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, aiohttp.ClientSession] = weakref.WeakKeyDictionary()
+_SHARED_UPL_CURL: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
+
+
+def _is_real_upl_aiohttp() -> bool:
+    cls = getattr(aiohttp, "ClientSession", None)
+    return bool(cls is not None and getattr(cls, "__module__", "").startswith("aiohttp"))
+
+
+async def _get_shared_uploader_aiohttp_session() -> aiohttp.ClientSession | None:
+    if not _is_real_upl_aiohttp():
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    sess = _SHARED_UPL_AIOHTTP.get(loop)
+    if sess is not None and not getattr(sess, "closed", True):
+        return sess
+    connector = aiohttp.TCPConnector(limit=16, ttl_dns_cache=300) if hasattr(aiohttp, "TCPConnector") else None
+    kw: dict[str, Any] = {"timeout": aiohttp.ClientTimeout(total=20)}
+    if connector is not None:
+        kw["connector"] = connector
+    sess = aiohttp.ClientSession(**kw)
+    _SHARED_UPL_AIOHTTP[loop] = sess
+    return sess
+
+
+async def _get_shared_uploader_curl_session() -> Any | None:
+    if not has_curl_cffi():
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    sess = _SHARED_UPL_CURL.get(loop)
+    if sess is not None and not getattr(sess, "_closed", False):
+        return sess
+    from curl_cffi.requests import AsyncSession
+
+    sess = AsyncSession(impersonate="chrome", timeout=20)
+    _SHARED_UPL_CURL[loop] = sess
+    return sess
+
+
 async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> tuple[bool, int, str]:
     url = _validate_external_url(url)
     hdrs = {"User-Agent": _UA, **(headers or {})}
@@ -356,24 +408,44 @@ async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> t
     redirect_codes = {301, 302, 303, 307, 308}
     saw_non_media_200 = False
     last_err_res: tuple[bool, int, str] | None = None
-    try:
+
+    async def _probe_with_sess(sess: Any) -> tuple[bool, int, str] | None:
+        nonlocal saw_non_media_200, last_err_res
         cur_url = url
-        async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
-            for _hop in range(8):
-                cur_url = _validate_external_url(cur_url)
-                req_kw: dict[str, Any] = {"allow_redirects": False}
-                if aiohttp_proxy:
-                    req_kw["proxy"] = aiohttp_proxy
-                next_url = ""
-                head_unsupported = False
-                async with sess.head(cur_url, **req_kw) as resp:
+        for _hop in range(8):
+            cur_url = _validate_external_url(cur_url)
+            req_kw: dict[str, Any] = {"headers": hdrs, "allow_redirects": False}
+            if aiohttp_proxy:
+                req_kw["proxy"] = aiohttp_proxy
+            next_url = ""
+            head_unsupported = False
+            async with sess.head(cur_url, **req_kw) as resp:
+                if resp.status in redirect_codes:
+                    loc = resp.headers.get("Location")
+                    if not loc:
+                        break
+                    next_url = urljoin(cur_url, loc)
+                elif resp.status in _HEAD_UNSUPPORTED_STATUSES:
+                    head_unsupported = True
+                elif resp.status < 400:
+                    res = _classify_direct_response(resp.status, resp.headers, cur_url)
+                    if not res[0]:
+                        saw_non_media_200 = True
+                    return res
+                else:
+                    last_err_res = _classify_direct_response(resp.status, resp.headers, cur_url)
+                    break
+            if next_url:
+                cur_url = _validate_external_url(next_url)
+                continue
+            if head_unsupported:
+                get_kw = {**req_kw, "headers": {**hdrs, "Range": "bytes=0-0"}}
+                async with sess.get(cur_url, **get_kw) as resp:
                     if resp.status in redirect_codes:
                         loc = resp.headers.get("Location")
                         if not loc:
                             break
                         next_url = urljoin(cur_url, loc)
-                    elif resp.status in _HEAD_UNSUPPORTED_STATUSES:
-                        head_unsupported = True
                     elif resp.status < 400:
                         res = _classify_direct_response(resp.status, resp.headers, cur_url)
                         if not res[0]:
@@ -385,26 +457,20 @@ async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> t
                 if next_url:
                     cur_url = _validate_external_url(next_url)
                     continue
-                if head_unsupported:
-                    get_kw = {**req_kw, "headers": {"Range": "bytes=0-0"}}
-                    async with sess.get(cur_url, **get_kw) as resp:
-                        if resp.status in redirect_codes:
-                            loc = resp.headers.get("Location")
-                            if not loc:
-                                break
-                            next_url = urljoin(cur_url, loc)
-                        elif resp.status < 400:
-                            res = _classify_direct_response(resp.status, resp.headers, cur_url)
-                            if not res[0]:
-                                saw_non_media_200 = True
-                            return res
-                        else:
-                            last_err_res = _classify_direct_response(resp.status, resp.headers, cur_url)
-                            break
-                    if next_url:
-                        cur_url = _validate_external_url(next_url)
-                        continue
-                break
+            break
+        return None
+
+    try:
+        shared_sess = await _get_shared_uploader_aiohttp_session()
+        if shared_sess is not None:
+            res_p = await _probe_with_sess(shared_sess)
+            if res_p is not None:
+                return res_p
+        else:
+            async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
+                res_p = await _probe_with_sess(sess)
+                if res_p is not None:
+                    return res_p
     except ValueError:
         raise
     except Exception:
@@ -412,10 +478,9 @@ async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> t
 
     if not saw_non_media_200 and has_curl_cffi():
         try:
-            from curl_cffi.requests import AsyncSession
-
-            cur_url = url
-            async with AsyncSession(impersonate="chrome", timeout=12) as sess:
+            sess_c = await _get_shared_uploader_curl_session()
+            if sess_c is not None:
+                cur_url = url
                 for _hop in range(8):
                     cur_url = _validate_external_url(cur_url)
                     req_kw_c: dict[str, Any] = {"headers": hdrs, "allow_redirects": False}
@@ -423,7 +488,7 @@ async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> t
                         req_kw_c["proxy"] = active_proxy
                     next_url = ""
                     head_unsupported = False
-                    resp_c = await sess.head(cur_url, **req_kw_c)
+                    resp_c = await sess_c.head(cur_url, **req_kw_c)
                     if resp_c.status_code in redirect_codes:
                         loc = resp_c.headers.get("Location") or resp_c.headers.get("location")
                         if not loc:
@@ -438,7 +503,7 @@ async def _head_direct_url(url: str, headers: dict[str, str] | None = None) -> t
                         continue
                     if head_unsupported:
                         get_kw_c = {**req_kw_c, "headers": {**hdrs, "Range": "bytes=0-0"}}
-                        resp_g = await sess.get(cur_url, **get_kw_c)
+                        resp_g = await sess_c.get(cur_url, **get_kw_c)
                         if resp_g.status_code in redirect_codes:
                             loc = resp_g.headers.get("Location") or resp_g.headers.get("location")
                             if not loc:
@@ -467,10 +532,9 @@ async def _fetch_text_resilient(url: str, headers: dict[str, str] | None = None)
     active_proxy = net_guard.get_active_proxy(url)
     if has_curl_cffi():
         try:
-            from curl_cffi.requests import AsyncSession
-
-            cur_url = url
-            async with AsyncSession(impersonate="chrome", timeout=20) as sess:
+            sess = await _get_shared_uploader_curl_session()
+            if sess is not None:
+                cur_url = url
                 for _hop in range(8):
                     cur_url = _validate_external_url(cur_url)
                     req_kw: dict[str, Any] = {"headers": hdrs, "allow_redirects": False}
@@ -1436,21 +1500,15 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                             estimated_bytes=dl.size_bytes,
                         )
                 for ps in ccv_post.player_sources:
-                    h = ps.height or 1080
+                    h = int(ps.height or 0)
                     if h > 0 and h not in by_height:
                         by_height[h] = UrlQualityOption(
                             format_id=ps.url,
                             height=h,
                             label=f"{h}p",
                         )
-                if not by_height and untagged_size > 0:
-                    by_height[480] = UrlQualityOption(
-                        format_id=ccv_post.url,
-                        height=480,
-                        label="SD",
-                        estimated_bytes=untagged_size,
-                    )
                 qualities = sorted(by_height.values(), key=lambda q: q.height, reverse=True)[:6]
+                has_ccv_sources = bool(qualities or ccv_post.downloads or ccv_post.player_sources)
                 return UrlProbeResult(
                     url=ccv_post.url,
                     title=ccv_post.title or "CompucaliTV",
@@ -1459,7 +1517,7 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
                     media_id=str(ccv_post.post_id),
                     qualities=qualities,
                     direct_size=untagged_size if not qualities else 0,
-                    rescued_by_playwright=bool(qualities),
+                    rescued_by_playwright=has_ccv_sources,
                     poster_url=getattr(ccv_post, "poster_url", "") or "",
                     overview=getattr(ccv_post, "overview", "") or "",
                     year=getattr(ccv_post, "year", "") or "",
@@ -1823,7 +1881,7 @@ async def _try_multirange_aiohttp(
                                 if resp.status != 206:
                                     raise RuntimeError(f"HTTP {resp.status} sin Range 206")
                                 first_piece = start_b == 0
-                                async for chunk in resp.content.iter_chunked(256 * 1024):
+                                async for chunk in resp.content.iter_chunked(512 * 1024):
                                     if cancel_event.is_set():
                                         raise JobCancelledError("Descarga cancelada por el usuario.")
                                     if not chunk:
@@ -1979,7 +2037,7 @@ async def _stream_direct_http_or_curl(
                             last_cb = 0.0
                             first_chunk = done == 0
                             with out_path.open(mode) as fp:
-                                async for chunk in resp.aiter_content(chunk_size=256 * 1024):
+                                async for chunk in resp.aiter_content(chunk_size=512 * 1024):
                                     if cancel_event.is_set():
                                         raise JobCancelledError("Descarga cancelada por el usuario.")
                                     if not chunk:
@@ -2075,7 +2133,7 @@ async def _stream_direct_http_or_curl(
                     last_cb = 0.0
                     first_chunk = done == 0
                     with out_path.open(mode) as fp:
-                        async for chunk in resp.content.iter_chunked(256 * 1024):
+                        async for chunk in resp.content.iter_chunked(512 * 1024):
                             if cancel_event.is_set():
                                 raise JobCancelledError("Descarga cancelada por el usuario.")
                             if not chunk:
@@ -2404,6 +2462,57 @@ def _hls_cdn_family_key(url: str) -> str:
     return ""
 
 
+def _hls_unpad_pkcs7(data: bytes) -> bytes:
+    if not data or len(data) % 16 != 0:
+        return data
+    pad = data[-1]
+    if 1 <= pad <= 16 and data.endswith(bytes([pad]) * pad):
+        return data[:-pad]
+    return data
+
+
+def _decrypt_hls_aes128(data: bytes, key: bytes, iv: bytes) -> bytes:
+    if len(key) != 16 or len(iv) != 16 or not data:
+        return data
+    trimmed = data[: len(data) - (len(data) % 16)] if (len(data) % 16) else data
+    if not trimmed:
+        return data
+    try:
+        from Cryptodome.Cipher import AES  # type: ignore
+
+        plain = AES.new(key, AES.MODE_CBC, iv).decrypt(trimmed)
+        return _hls_unpad_pkcs7(plain)
+    except ImportError:
+        pass
+    try:
+        from Crypto.Cipher import AES  # type: ignore
+
+        plain = AES.new(key, AES.MODE_CBC, iv).decrypt(trimmed)
+        return _hls_unpad_pkcs7(plain)
+    except ImportError:
+        pass
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+        plain = dec.update(trimmed) + dec.finalize()
+        return _hls_unpad_pkcs7(plain)
+    except ImportError:
+        pass
+    raise RuntimeError("No hay librería AES disponible para descifrar HLS AES-128.")
+
+
+def _parse_hls_iv(iv_raw: str, media_seq: int) -> bytes:
+    clean = (iv_raw or "").strip()
+    if clean:
+        if clean.lower().startswith("0x"):
+            clean = clean[2:]
+        clean = clean.zfill(32)[-32:]
+        with contextlib.suppress(ValueError):
+            return bytes.fromhex(clean)
+    return int(max(0, media_seq)).to_bytes(16, "big")
+
+
 async def _curl_cffi_hls_download(
     stream_url: str,
     out_path: Path,
@@ -2417,31 +2526,26 @@ async def _curl_cffi_hls_download(
     try:
         stream_url = _validate_external_url(stream_url)
         eff_headers = dict(headers)
-        playlist_txt = await _fetch_text_resilient(stream_url, eff_headers)
-        if (not playlist_txt or "#EXTM3U" not in playlist_txt.upper()) and any(
-            k.lower() == "origin" for k in eff_headers
-        ):
-            no_origin = {k: v for k, v in eff_headers.items() if k.lower() != "origin"}
-            alt_txt = await _fetch_text_resilient(stream_url, no_origin)
-            if alt_txt and "#EXTM3U" in alt_txt.upper():
-                playlist_txt = alt_txt
-                eff_headers = no_origin
-        if (not playlist_txt or "#EXTM3U" not in playlist_txt.upper()) and eff_headers.get("Referer"):
-            ref_parsed = urlparse(eff_headers["Referer"])
+        header_variants: list[dict[str, str]] = [eff_headers]
+        if any(k.lower() == "origin" for k in eff_headers):
+            header_variants.append({k: v for k, v in eff_headers.items() if k.lower() != "origin"})
+        if eff_headers.get("Referer") or eff_headers.get("referer"):
+            ref_val = eff_headers.get("Referer") or eff_headers.get("referer") or ""
+            ref_parsed = urlparse(ref_val)
+            ua_val = eff_headers.get("User-Agent") or _UA
             if ref_parsed.scheme and ref_parsed.netloc:
-                min_hdrs = {
-                    "User-Agent": eff_headers.get("User-Agent") or (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                    ),
-                    "Referer": f"{ref_parsed.scheme}://{ref_parsed.netloc}/",
-                }
-                alt_txt2 = await _fetch_text_resilient(stream_url, min_hdrs)
-                if alt_txt2 and "#EXTM3U" in alt_txt2.upper():
-                    playlist_txt = alt_txt2
-                    eff_headers = min_hdrs
+                header_variants.append({"User-Agent": ua_val, "Referer": f"{ref_parsed.scheme}://{ref_parsed.netloc}/"})
+            header_variants.append({"User-Agent": ua_val})
+
+        playlist_txt = ""
+        for cand_hdrs in header_variants:
+            txt = await _fetch_text_resilient(stream_url, cand_hdrs)
+            if txt and "#EXTM3U" in txt.upper():
+                playlist_txt = txt
+                eff_headers = cand_hdrs
+                break
         if not playlist_txt or "#EXTM3U" not in playlist_txt.upper():
-            logger.debug("Respaldo HLS curl_cffi sin playlist válida (%s)", stream_url.split("?", 1)[0][:70])
+            logger.warning("Respaldo HLS curl_cffi sin playlist válida (%s)", stream_url.split("?", 1)[0][:70])
             return None
 
         media_url = stream_url
@@ -2452,45 +2556,93 @@ async def _curl_cffi_hls_download(
             best_v = max(variants, key=lambda v: (v.height, v.bandwidth))
             media_url = _validate_external_url(best_v.url)
             playlist_txt = await _fetch_text_resilient(media_url, eff_headers)
-            if not playlist_txt:
+            if not playlist_txt or "#EXTM3U" not in playlist_txt.upper():
                 return None
 
-        if "#EXT-X-KEY" in playlist_txt.upper() and "METHOD=NONE" not in playlist_txt.upper():
-            return None
+        media_seq = 0
+        seg_entries: list[tuple[str, str, bytes | None]] = []
+        init_entry: tuple[str, str, bytes | None] | None = None
+        cur_method = "NONE"
+        cur_key_uri = ""
+        cur_iv_str = ""
+        seg_idx_counter = 0
 
-        seg_urls: list[str] = []
-        init_url = ""
         for raw_ln in playlist_txt.splitlines():
             ln = raw_ln.strip()
             if not ln:
                 continue
-            if ln.upper().startswith("#EXT-X-MAP:"):
+            up_ln = ln.upper()
+            if up_ln.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+                val_s = ln.split(":", 1)[1].strip()
+                if val_s.isdigit():
+                    media_seq = int(val_s)
+                continue
+            if up_ln.startswith("#EXT-X-KEY:"):
+                m_meth = re.search(r"METHOD=([A-Z0-9-]+)", ln, re.IGNORECASE)
+                cur_method = (m_meth.group(1).upper() if m_meth else "NONE")
+                if cur_method not in {"NONE", "AES-128"}:
+                    logger.warning("Respaldo HLS curl_cffi no soporta cifrado %s.", cur_method)
+                    return None
+                m_uri = re.search(r'URI="([^"]+)"', ln, re.IGNORECASE)
+                cur_key_uri = _validate_external_url(urljoin(media_url, m_uri.group(1))) if (m_uri and cur_method == "AES-128") else ""
+                m_iv = re.search(r"IV=(0x[0-9a-fA-F]+)", ln, re.IGNORECASE)
+                cur_iv_str = m_iv.group(1) if m_iv else ""
+                continue
+            if up_ln.startswith("#EXT-X-MAP:"):
                 m_map = re.search(r'URI="([^"]+)"', ln, re.IGNORECASE)
                 if m_map:
-                    init_url = _validate_external_url(urljoin(media_url, m_map.group(1)))
+                    init_u = _validate_external_url(urljoin(media_url, m_map.group(1)))
+                    iv_b = _parse_hls_iv(cur_iv_str, media_seq) if (cur_method == "AES-128" and cur_key_uri) else None
+                    init_entry = (init_u, cur_key_uri if cur_method == "AES-128" else "", iv_b)
                 continue
             if ln.startswith("#"):
                 continue
-            seg_urls.append(_validate_external_url(urljoin(media_url, ln)))
+            seg_u = _validate_external_url(urljoin(media_url, ln))
+            iv_b = (
+                _parse_hls_iv(cur_iv_str, media_seq + seg_idx_counter)
+                if (cur_method == "AES-128" and cur_key_uri)
+                else None
+            )
+            seg_entries.append((seg_u, cur_key_uri if cur_method == "AES-128" else "", iv_b))
+            seg_idx_counter += 1
 
-        if not seg_urls:
+        if not seg_entries:
             return None
-        if init_url:
-            seg_urls = [init_url, *seg_urls]
+        if init_entry is not None:
+            seg_entries = [init_entry, *seg_entries]
 
         from curl_cffi.requests import AsyncSession
 
         active_proxy = net_guard.get_active_proxy(media_url)
-        tmp_raw = out_path.with_suffix(".fmp4.part" if init_url else ".ts.part")
-        total_segs = len(seg_urls)
+        tmp_raw = out_path.with_suffix(".fmp4.part" if init_entry is not None else ".ts.part")
+        total_segs = len(seg_entries)
         results_buf: dict[int, bytes] = {}
-        sem = asyncio.Semaphore(4)
+        key_cache: dict[str, bytes] = {}
+        key_lock = asyncio.Lock()
+        sem = asyncio.Semaphore(8)
         t0 = time.monotonic()
         last_cb = 0.0
         bytes_written = 0
 
         async with AsyncSession(impersonate="chrome", timeout=35) as sess:
-            async def _fetch_seg(idx: int, seg_u: str) -> None:
+            async def _get_aes_key(k_uri: str) -> bytes:
+                async with key_lock:
+                    if k_uri in key_cache:
+                        return key_cache[k_uri]
+                    for att in range(3):
+                        req_kw: dict[str, Any] = {"headers": eff_headers, "allow_redirects": True}
+                        if active_proxy:
+                            req_kw["proxy"] = active_proxy
+                        resp = await sess.get(k_uri, **req_kw)
+                        if resp.status_code < 400 and resp.content and len(resp.content) == 16:
+                            key_cache[k_uri] = bytes(resp.content)
+                            return key_cache[k_uri]
+                        if att == 2:
+                            raise RuntimeError(f"HLS key HTTP {resp.status_code}")
+                        await asyncio.sleep(0.4 * (att + 1))
+                    raise RuntimeError("HLS key inválida")
+
+            async def _fetch_seg(idx: int, seg_u: str, k_uri: str, iv_b: bytes | None) -> None:
                 async with sem:
                     if cancel_event.is_set():
                         raise JobCancelledError("Descarga cancelada por el usuario.")
@@ -2500,19 +2652,23 @@ async def _curl_cffi_hls_download(
                             req_kw["proxy"] = active_proxy
                         resp = await sess.get(seg_u, **req_kw)
                         if resp.status_code < 400 and resp.content:
-                            results_buf[idx] = bytes(resp.content)
+                            raw_b = bytes(resp.content)
+                            if k_uri and iv_b is not None:
+                                aes_k = await _get_aes_key(k_uri)
+                                raw_b = _decrypt_hls_aes128(raw_b, aes_k, iv_b)
+                            results_buf[idx] = raw_b
                             return
                         if att == 2:
                             raise RuntimeError(f"HLS seg HTTP {resp.status_code}")
                         await asyncio.sleep(0.5 * (att + 1))
 
-            batch_sz = 16
+            batch_sz = 24
             out_path.parent.mkdir(parents=True, exist_ok=True)
             with tmp_raw.open("wb") as fp:
                 for start_i in range(0, total_segs, batch_sz):
                     end_i = min(total_segs, start_i + batch_sz)
                     await asyncio.gather(
-                        *(_fetch_seg(idx, seg_urls[idx]) for idx in range(start_i, end_i))
+                        *(_fetch_seg(idx, *seg_entries[idx]) for idx in range(start_i, end_i))
                     )
                     for idx in range(start_i, end_i):
                         chunk = results_buf.pop(idx, b"")
@@ -2529,7 +2685,7 @@ async def _curl_cffi_hls_download(
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-i", str(tmp_raw), "-c", "copy",
             ]
-            if use_bsf and not init_url:
+            if use_bsf and init_entry is None:
                 cmd.extend(["-bsf:a", "aac_adtstoasc"])
             cmd.append(str(out_path))
             proc = await asyncio.create_subprocess_exec(
@@ -2563,15 +2719,18 @@ async def _sort_candidates_by_resolution_and_size(
     meta: list[dict[str, Any]] = []
     head_tasks = []
 
+    probe_sem = asyncio.Semaphore(6)
+
     async def _probe_len(cand_url: str, idx: int) -> tuple[int, int]:
         low = cand_url.lower()
         if any(ext in low for ext in (".mp4", ".webm", ".mkv", ".mov")):
-            try:
-                ok, clen, _ = await asyncio.wait_for(_head_direct_url(cand_url, headers), timeout=4.5)
-                if ok and clen > 0:
-                    return (idx, clen)
-            except Exception:
-                pass
+            async with probe_sem:
+                try:
+                    ok, clen, _ = await asyncio.wait_for(_head_direct_url(cand_url, headers), timeout=3.0)
+                    if ok and clen > 0:
+                        return (idx, clen)
+                except Exception:
+                    pass
         return (idx, 0)
 
     for i, c in enumerate(candidates):
@@ -2650,6 +2809,7 @@ async def download_from_url(
     preferred_provider: str = "",
     excluded_source_urls: set[str] | list[str] | None = None,
     strict_resolution: bool = True,
+    on_stage: Callable[[str], Awaitable[None]] | None = None,
 ) -> Path:
     """Descarga archivo directo o vía yt-dlp con rescate automático curl-cffi + Playwright Chromium."""
     url = _validate_external_url(url)
@@ -2657,6 +2817,11 @@ async def download_from_url(
     extra_headers = {"User-Agent": _UA, **(headers or {})}
     if filename_hint == LEECH_PLACEHOLDER_NAME:
         filename_hint = ""
+
+    async def _emit_stage(label: str) -> None:
+        if on_stage and label:
+            with contextlib.suppress(Exception):
+                await on_stage(label)
 
     if is_mega_url(url):
         # Mega entrega contenido cifrado: se descifra en streaming (con reanudación) en mega_dl.
@@ -2707,6 +2872,31 @@ async def download_from_url(
         except OSError:
             return downloaded
 
+    def _find_folder_multipart_group(nodes: list[Any]) -> list[Any]:
+        if len(nodes) < 2:
+            return []
+        groups: dict[str, list[tuple[int, Any]]] = {}
+        for nd in nodes:
+            name = str(getattr(nd, "name", "") or "")
+            low_name = name.lower()
+            if any(bad in low_name for bad in ("sample", "trailer", "muestra")) or low_name.endswith((".txt", ".nfo", ".url", ".srt", ".ass")):
+                continue
+            pinfo = extract_multipart_part_info(str(getattr(nd, "url", "") or ""), name)
+            if pinfo is None:
+                continue
+            stem_key, pnum, _raw_fname = pinfo
+            if pnum > 0 and stem_key:
+                groups.setdefault(stem_key, []).append((pnum, nd))
+        best: list[tuple[int, Any]] = []
+        for entries in groups.values():
+            by_num: dict[int, Any] = {}
+            for pnum, nd in entries:
+                if pnum not in by_num:
+                    by_num[pnum] = nd
+            if len(by_num) >= 2 and len(by_num) > len(best):
+                best = sorted(by_num.items(), key=lambda x: x[0])
+        return [nd for _, nd in best]
+
     def _match_ccv_folder_node(nodes: list[Any], post_obj: Any, hint: str) -> Any | None:
         if not nodes:
             return None
@@ -2719,10 +2909,32 @@ async def download_from_url(
             if m_hint:
                 s_num = int(m_hint.group(1))
                 e_num = int(m_hint.group(2))
-        if e_num <= 0:
-            return None
-
         vid_exts = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm"}
+        if e_num <= 0:
+            # Película en carpeta: elegir el video principal (sin samples/trailers) o el archivo único/primario
+            candidates: list[tuple[int, int, Any]] = []
+            for nd in nodes:
+                name = str(getattr(nd, "name", "") or "")
+                low_name = name.lower()
+                if low_name.endswith((".txt", ".nfo", ".url", ".srt", ".ass", ".vtt", ".jpg", ".jpeg", ".png", ".md5", ".sfv")):
+                    continue
+                is_sample = any(bad in low_name for bad in ("sample", "trailer", "muestra"))
+                ext_s = Path(low_name).suffix
+                sz = int(getattr(nd, "size", 0) or 0)
+                if ext_s in vid_exts and not is_sample:
+                    tier = 4
+                elif is_archive_file(Path(name)) and not is_sample:
+                    tier = 3
+                elif ext_s in vid_exts:
+                    tier = 2
+                else:
+                    tier = 1
+                candidates.append((tier, sz, nd))
+            if not candidates:
+                return nodes[0]
+            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            return candidates[0][2]
+
         scored: list[tuple[int, Any]] = []
         for nd in nodes:
             name = str(getattr(nd, "name", "") or "")
@@ -2762,19 +2974,26 @@ async def download_from_url(
         cur_headers: dict[str, str] | None = None,
         cur_filename_hint: str = "",
         cur_expected_size: int = 0,
+        dest_override: Path | None = None,
+        progress_cb: DownloadProgressCb | None = None,
     ) -> Path:
         host_kind = host_hint or identify_file_host(orig_host_url)
         hdrs_base = dict(cur_headers or extra_headers)
+        target_dir = dest_override or dest_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        eff_prog = progress_cb if progress_cb is not None else on_progress
         try:
             ext_res = resolved_init if resolved_init is not None else (await resolve_host_link(_validate_external_url(orig_host_url)) if host_kind else None)
         except BrowserDownloadRequiredError:
             from core.gofile_browser import download_via_browser_click
 
+            await _emit_stage(f"Resolviendo {format_compucali_provider_label(host_kind or '', orig_host_url)} con Chromium...")
             return await download_via_browser_click(
                 orig_host_url,
-                dest_dir,
+                target_dir,
                 bin_dir=bin_dir,
                 cancel_event=cancel_event,
+                on_progress=eff_prog,
             )
         except HostLinkError as hl_exc:
             low_hl = str(hl_exc).lower()
@@ -2787,7 +3006,8 @@ async def download_from_url(
             ):
                 from core.gofile_browser import download_gofile_via_browser
 
-                out_fallback = dest_dir / (
+                await _emit_stage("Resolviendo GoFile con Chromium...")
+                out_fallback = target_dir / (
                     "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in (cur_filename_hint or "gofile_video.mp4")).strip(" .")
                     or "gofile_video.mp4"
                 )
@@ -2796,7 +3016,7 @@ async def download_from_url(
                     out_fallback,
                     bin_dir=bin_dir,
                     cancel_event=cancel_event,
-                    on_progress=on_progress,
+                    on_progress=eff_prog,
                 )
             raise
 
@@ -2826,7 +3046,7 @@ async def download_from_url(
             c if c.isalnum() or c in " -_.()[]" else "_"
             for c in (eff_hint or head_nm or fallback_url_name or "download.mp4")
         ).strip(" .") or "download.mp4"
-        out_file = dest_dir / final_name
+        out_file = target_dir / final_name
 
         try:
             return await _stream_direct_http_or_curl(
@@ -2835,7 +3055,7 @@ async def download_from_url(
                 hdrs_base,
                 cancel_event,
                 eff_size,
-                on_progress,
+                eff_prog,
             )
         except (HtmlInsteadOfFileError, RuntimeError) as gf_exc:
             low_err = str(gf_exc).lower()
@@ -2874,7 +3094,7 @@ async def download_from_url(
                         ref_headers,
                         cancel_event,
                         ref_size,
-                        on_progress,
+                        eff_prog,
                         **retry_kw,
                     )
             except (JobCancelledError, ValueError):
@@ -2893,7 +3113,7 @@ async def download_from_url(
                     out_file,
                     bin_dir=bin_dir,
                     cancel_event=cancel_event,
-                    on_progress=on_progress,
+                    on_progress=eff_prog,
                 )
             raise gf_exc
 
@@ -2918,6 +3138,33 @@ async def download_from_url(
             magnet_urls = [u for u in magnet_urls if u not in excluded_set]
             host_urls = sort_compucalitv_hosts_by_health(host_urls, ccv_post, max_height=max_height)
 
+            grouped_dls = group_compucalitv_host_sources(ccv_post.downloads)
+            part_groups: dict[str, list[str]] = {}
+            url_to_group_rep: dict[str, str] = {}
+            for rep_dl, purls, nparts in grouped_dls:
+                rep_u = (rep_dl.url or "").strip()
+                if not rep_u or nparts <= 1:
+                    continue
+                part_groups[rep_u] = list(purls)
+                for pu in purls:
+                    url_to_group_rep[pu.strip()] = rep_u
+
+            def _collapse_and_filter_hosts(raw_hosts: list[str]) -> list[str]:
+                collapsed: list[str] = []
+                seen_reps: set[str] = set()
+                for hu in raw_hosts:
+                    rep = url_to_group_rep.get(hu.strip(), hu.strip())
+                    if not rep or rep in seen_reps:
+                        continue
+                    grp = part_groups.get(rep, [rep])
+                    if any(pu in excluded_set for pu in grp):
+                        continue
+                    seen_reps.add(rep)
+                    collapsed.append(rep)
+                return collapsed
+
+            host_urls = _collapse_and_filter_hosts(host_urls)
+
             pref_url = (preferred_source_url or "").strip()
             pref_prov = (preferred_provider or "").strip().lower()
             embed_url_set = {ps.url.strip() for ps in ccv_post.player_sources if ps.url.strip()}
@@ -2928,7 +3175,8 @@ async def download_from_url(
                 elif pref_url in embed_url_set:
                     host_urls, embeds, magnet_urls = [], [pref_url], []
                 else:
-                    host_urls, embeds, magnet_urls = [pref_url], [], []
+                    rep_pref = url_to_group_rep.get(pref_url, pref_url)
+                    host_urls, embeds, magnet_urls = [rep_pref], [], []
             elif pref_prov and pref_prov != "auto":
                 def _matches_prov(u_cand: str) -> bool:
                     f_h = (identify_file_host(u_cand) or "").lower()
@@ -2946,18 +3194,21 @@ async def download_from_url(
                 dl_height_map = {dl.url.strip(): int(dl.height or 0) for dl in ccv_post.downloads if dl.url.strip()}
                 ps_height_map = {ps.url.strip(): int(ps.height or 0) for ps in ccv_post.player_sources if ps.url.strip()}
                 exact_hosts = [u for u in host_urls if dl_height_map.get(u, 0) == max_height]
+                untagged_hosts = [u for u in host_urls if dl_height_map.get(u, 0) == 0]
                 exact_embeds = [u for u in embeds if ps_height_map.get(u, 0) == max_height]
                 untagged_embeds = [u for u in embeds if ps_height_map.get(u, 0) == 0]
                 if exact_hosts or exact_embeds:
-                    host_urls = exact_hosts
+                    host_urls = exact_hosts + untagged_hosts
                     embeds = exact_embeds + untagged_embeds
                     exact_magnets = [u for u in magnet_urls if dl_height_map.get(u, 0) == max_height]
-                    magnet_urls = exact_magnets
+                    untagged_magnets = [u for u in magnet_urls if dl_height_map.get(u, 0) == 0]
+                    magnet_urls = exact_magnets + untagged_magnets
 
             ytdlp_ccv = await asyncio.to_thread(ensure_ytdlp, bin_dir)
             ccv_errs: list[str] = []
             host_embed_errs: list[str] = []
             magnet_errs: list[str] = []
+            attempted_urls: set[str] = set()
             has_direct_or_embed = bool(host_urls or embeds)
 
             def _src_label(src_u: str) -> str:
@@ -2970,6 +3221,13 @@ async def download_from_url(
                 if emb_origin:
                     emb_hdrs["Origin"] = emb_origin
                 local_err = ""
+                _non_antibot_ytdlp = (
+                    "unsupported url",
+                    "http error 404",
+                    "video unavailable",
+                    "has been removed",
+                    "does not exist",
+                )
                 if ytdlp_ccv:
                     for imp in (False, True) if has_curl_cffi() else (False,):
                         rc_e, f_e, err_e = await _run_ytdlp_download(
@@ -2987,26 +3245,34 @@ async def download_from_url(
                             return f_e
                         if err_e:
                             local_err = err_e.splitlines()[-1][:100]
+                            if not imp and any(tok in err_e.lower() for tok in _non_antibot_ytdlp):
+                                break
                 try:
                     inner = await sniff_web_media(embed_u, bin_dir=bin_dir, timeout_sec=26.0)
-                    inner_hdrs = {**emb_hdrs, **inner.headers}
-                    if not any(k.lower() == "referer" for k in inner.headers):
+                    raw_inner_hdrs = dict(getattr(inner, "headers", None) or {})
+                    inner_hdrs = {**emb_hdrs, **raw_inner_hdrs}
+                    if not any(k.lower() == "referer" for k in raw_inner_hdrs):
                         inner_hdrs["Referer"] = embed_u
-                    if emb_origin and not any(k.lower() == "origin" for k in inner.headers):
+                    if emb_origin and not any(k.lower() == "origin" for k in raw_inner_hdrs):
                         inner_hdrs["Origin"] = emb_origin
-                    inner_ck = write_netscape_cookies(inner.cookies, dest_dir / "cookies_ccv.txt")
+                    inner_ck = write_netscape_cookies(getattr(inner, "cookies", None) or [], dest_dir / "cookies_ccv.txt")
                     sorted_inner = await _sort_candidates_by_resolution_and_size(
-                        inner.media_urls, max_height=max_height, headers=inner_hdrs
+                        list(getattr(inner, "media_urls", None) or []), max_height=max_height, headers=inner_hdrs
                     )
                     non_audio = [u for u in sorted_inner if not _is_audio_only_hls_url(u)]
                     if non_audio:
                         sorted_inner = non_audio
+                    media_hdrs_map = getattr(inner, "media_headers", None) or {}
+                    inner_cookies_hdr = str(getattr(inner, "cookies_header", "") or "").strip()
                     failed_cdn_families: set[str] = set()
                     for m_u in sorted_inner[:4]:
                         m_u = _validate_external_url(m_u)
                         fam = _hls_cdn_family_key(m_u)
                         if fam and fam in failed_cdn_families:
                             continue
+                        url_hdrs = {**inner_hdrs, **dict(media_hdrs_map.get(m_u) or {})}
+                        if inner_cookies_hdr and not any(k.lower() == "cookie" for k in url_hdrs):
+                            url_hdrs["Cookie"] = inner_cookies_hdr
                         if ytdlp_ccv:
                             for imp in (False, True) if has_curl_cffi() else (False,):
                                 rc_m, f_m, err_m = await _run_ytdlp_download(
@@ -3015,7 +3281,7 @@ async def download_from_url(
                                     dest_dir,
                                     cancel_event,
                                     max_height,
-                                    inner_hdrs,
+                                    url_hdrs,
                                     cookies_file=inner_ck,
                                     impersonate=imp,
                                     on_progress=on_progress,
@@ -3023,30 +3289,48 @@ async def download_from_url(
                                 )
                                 if rc_m == 0 and f_m is not None:
                                     return f_m
-                                if err_m and ("403" in err_m or "forbidden" in err_m.lower()) and not local_err:
-                                    local_err = "stream HLS rechazó acceso (HTTP 403)"
+                                if err_m:
+                                    low_em = err_m.lower()
+                                    if ("403" in low_em or "forbidden" in low_em) and not local_err:
+                                        local_err = "stream HLS rechazó acceso (HTTP 403)"
+                                    if not imp and any(tok in low_em for tok in _non_antibot_ytdlp):
+                                        break
                         resolved_m = _validate_external_url(
-                            await _resolve_hls_variant_for_height(m_u, inner_hdrs, max_height)
+                            await _resolve_hls_variant_for_height(m_u, url_hdrs, max_height)
                         )
                         out_mp4 = dest_dir / f"{Path(filename_hint).stem or 'pelicula'}.mp4"
+                        is_hls_resolved = any(
+                            tok in resolved_m.lower() for tok in (".m3u8", "master.txt", "playlist")
+                        )
                         ff_m = await _ffmpeg_stream_copy_download(
                             resolved_m,
                             out_mp4,
-                            inner_hdrs,
+                            url_hdrs,
                             cancel_event,
                         )
                         if ff_m is not None:
                             return ff_m
-                        if any(tok in resolved_m.lower() for tok in (".m3u8", "master.txt", "playlist")):
+                        if is_hls_resolved:
                             hls_m = await _curl_cffi_hls_download(
                                 resolved_m,
                                 out_mp4,
-                                inner_hdrs,
+                                url_hdrs,
                                 cancel_event,
                                 on_progress=on_progress,
                             )
                             if hls_m is not None:
                                 return hls_m
+                        else:
+                            no_org_hdrs = {k: v for k, v in url_hdrs.items() if k.lower() != "origin"}
+                            if no_org_hdrs != url_hdrs:
+                                ff_m2 = await _ffmpeg_stream_copy_download(
+                                    resolved_m,
+                                    out_mp4,
+                                    no_org_hdrs,
+                                    cancel_event,
+                                )
+                                if ff_m2 is not None:
+                                    return ff_m2
                         if fam:
                             failed_cdn_families.add(fam)
                     if not sorted_inner and not local_err:
@@ -3061,11 +3345,14 @@ async def download_from_url(
                     host_embed_errs.append(msg_e)
                 return None
 
-            async def _extract_ccv_archive_video(arc_path: Path) -> Path | None:
+            async def _extract_ccv_archive_video(arc_path: Path, cleanup_dir: Path | None = None) -> Path | None:
+                await _emit_stage("Descomprimiendo archivo de video...")
                 with contextlib.suppress(OSError):
                     head_b = arc_path.read_bytes()[:96].lstrip().lower()
                     if head_b.startswith((b"<!doctype", b"<html", b"<head", b"<title", b"<?xml")):
                         arc_path.unlink(missing_ok=True)
+                        if cleanup_dir is not None:
+                            shutil.rmtree(cleanup_dir, ignore_errors=True)
                         raise HtmlInsteadOfFileError("el servidor devolvió una página HTML en lugar del archivo comprimido")
                 ext_dir = dest_dir / "arc_ext"
                 shutil.rmtree(ext_dir, ignore_errors=True)
@@ -3082,6 +3369,8 @@ async def download_from_url(
                             shutil.move(str(best_vid), str(target_vid))
                             arc_path.unlink(missing_ok=True)
                             shutil.rmtree(ext_dir, ignore_errors=True)
+                            if cleanup_dir is not None:
+                                shutil.rmtree(cleanup_dir, ignore_errors=True)
                             return target_vid
                         if all_files:
                             last_arc_err = f"sin pistas de video entre {len(all_files)} archivo(s)"
@@ -3094,51 +3383,190 @@ async def download_from_url(
                     logger.warning("Extracción fallida para %s: %s", arc_path.name, last_arc_err)
                 shutil.rmtree(ext_dir, ignore_errors=True)
                 arc_path.unlink(missing_ok=True)
+                if cleanup_dir is not None:
+                    shutil.rmtree(cleanup_dir, ignore_errors=True)
                 return None
+
+            async def _download_single_host_file(
+                single_u: str,
+                *,
+                target_dir: Path | None = None,
+                part_idx: int = 0,
+                total_parts: int = 1,
+                hint_override: str = "",
+            ) -> Path:
+                out_folder = target_dir or dest_dir
+                out_folder.mkdir(parents=True, exist_ok=True)
+
+                async def _scaled_prog(done_b: int, tot_b: int, spd_b: float) -> None:
+                    if not on_progress:
+                        return
+                    if total_parts > 1 and tot_b > 0:
+                        part_frac = min(1.0, max(0.0, done_b / float(tot_b)))
+                        overall_pct = ((part_idx - 1) + part_frac) / float(total_parts)
+                        pseudo_tot = max(tot_b * total_parts, 1)
+                        await on_progress(int(overall_pct * pseudo_tot), pseudo_tot, spd_b)
+                    else:
+                        await on_progress(done_b, tot_b, spd_b)
+
+                if is_mega_url(single_u):
+                    safe_mega_u = _validate_external_url(single_u)
+                    parsed_m = parse_mega_url(safe_mega_u)
+                    if parsed_m.kind == "folder" and not parsed_m.sub_id:
+                        listing = await probe_mega(safe_mega_u, bin_dir)
+                        if int(getattr(ccv_post, "episode_number", 0) or 0) <= 0:
+                            mp_nodes = _find_folder_multipart_group(listing.nodes)
+                            if len(mp_nodes) >= 2:
+                                mp_dir = dest_dir / f"parts_{secrets.token_hex(3)}"
+                                mp_dir.mkdir(parents=True, exist_ok=True)
+                                part_paths: list[Path] = []
+                                try:
+                                    async with MegaClient(bin_dir=bin_dir) as cli:
+                                        for idx_n, nd in enumerate(mp_nodes, 1):
+                                            clean_n = "".join(
+                                                c if c.isalnum() or c in " -_.()[]" else "_" for c in (nd.name or f"parte_{idx_n}.rar")
+                                            ).strip(" .") or f"parte_{idx_n}.rar"
+                                            async def _mp_prog(db: int, tb: int, sb: float, _i: int = idx_n) -> None:
+                                                if not on_progress:
+                                                    return
+                                                if tb > 0:
+                                                    p_f = min(1.0, max(0.0, db / float(tb)))
+                                                    ov = ((_i - 1) + p_f) / float(len(mp_nodes))
+                                                    ptot = max(tb * len(mp_nodes), 1)
+                                                    await on_progress(int(ov * ptot), ptot, sb)
+                                                else:
+                                                    await on_progress(db, tb, sb)
+                                            dl_nd = await cli.download_node(nd, mp_dir / clean_n, cancel_event, _mp_prog)
+                                            part_paths.append(dl_nd)
+                                    vid = await _extract_ccv_archive_video(part_paths[0], cleanup_dir=mp_dir)
+                                    if vid is None:
+                                        raise RuntimeError("archivo comprimido multiparte sin video válido")
+                                    return vid
+                                except Exception:
+                                    shutil.rmtree(mp_dir, ignore_errors=True)
+                                    raise
+                        matched_node = _match_ccv_folder_node(listing.nodes, ccv_post, filename_hint)
+                        if matched_node is None:
+                            raise RuntimeError("archivo no encontrado en carpeta de Mega")
+                        clean_nd_name = "".join(
+                            c if c.isalnum() or c in " -_.()[]" else "_" for c in (matched_node.name or "video.mkv")
+                        ).strip(" .") or "video.mkv"
+                        async with MegaClient(bin_dir=bin_dir) as cli:
+                            return await cli.download_node(
+                                matched_node, out_folder / clean_nd_name, cancel_event, _scaled_prog
+                            )
+                    return await download_mega_url(
+                        safe_mega_u, out_folder, cancel_event, _scaled_prog, bin_dir
+                    )
+
+                target_host_u = single_u
+                h_kind = identify_file_host(single_u)
+                if h_kind in {"megaup", "gofile"} and (
+                    "/folder/" in single_u.lower() or (h_kind == "gofile" and "/d/" in single_u.lower() and "#" not in single_u)
+                ):
+                    expanded = None
+                    with contextlib.suppress(Exception):
+                        expanded = await expand_host_folder(_validate_external_url(single_u), bin_dir)
+                    if expanded and expanded.items and len(expanded.items) > 1:
+                        if int(getattr(ccv_post, "episode_number", 0) or 0) <= 0:
+                            mp_items = _find_folder_multipart_group(expanded.items)
+                            if len(mp_items) >= 2:
+                                mp_dir = dest_dir / f"parts_{secrets.token_hex(3)}"
+                                mp_dir.mkdir(parents=True, exist_ok=True)
+                                part_paths = []
+                                try:
+                                    for idx_n, it in enumerate(mp_items, 1):
+                                        await _emit_stage(
+                                            f"Descargando {format_compucali_provider_label(h_kind)} · Parte {idx_n}/{len(mp_items)}"
+                                        )
+
+                                        async def _folder_mp_prog(db: int, tb: int, sb: float, _i: int = idx_n) -> None:
+                                            if not on_progress:
+                                                return
+                                            if tb > 0:
+                                                p_f = min(1.0, max(0.0, db / float(tb)))
+                                                ov = ((_i - 1) + p_f) / float(len(mp_items))
+                                                ptot = max(tb * len(mp_items), 1)
+                                                await on_progress(int(ov * ptot), ptot, sb)
+                                            else:
+                                                await on_progress(db, tb, sb)
+
+                                        p_dl = await _download_host_with_recovery(
+                                            it.url,
+                                            host_hint=identify_file_host(it.url) or h_kind or "",
+                                            cur_headers=extra_headers,
+                                            cur_filename_hint=it.name or f"parte_{idx_n}.rar",
+                                            cur_expected_size=int(getattr(it, "size", 0) or 0),
+                                            dest_override=mp_dir,
+                                            progress_cb=_folder_mp_prog,
+                                        )
+                                        part_paths.append(p_dl)
+                                    vid = await _extract_ccv_archive_video(part_paths[0], cleanup_dir=mp_dir)
+                                    if vid is None:
+                                        raise RuntimeError("carpeta multiparte sin video válido")
+                                    return vid
+                                except Exception:
+                                    shutil.rmtree(mp_dir, ignore_errors=True)
+                                    raise
+                        matched_it = _match_ccv_folder_node(expanded.items, ccv_post, filename_hint)
+                        if matched_it is None:
+                            raise RuntimeError(f"{format_compucali_provider_label(h_kind)} archivo no encontrado en carpeta")
+                        target_host_u = matched_it.url
+                        hint_override = hint_override or matched_it.name
+
+                return await _download_host_with_recovery(
+                    target_host_u,
+                    host_hint=identify_file_host(target_host_u) or h_kind or "",
+                    cur_headers=extra_headers,
+                    cur_filename_hint=hint_override or filename_hint or "compucalitv.mkv",
+                    dest_override=out_folder,
+                    progress_cb=_scaled_prog if total_parts > 1 else on_progress,
+                )
 
             async def _try_ccv_host(host_u: str) -> Path | None:
                 try:
-                    downloaded_p: Path | None = None
-                    if is_mega_url(host_u):
-                        safe_mega_u = _validate_external_url(host_u)
-                        parsed_m = parse_mega_url(safe_mega_u)
-                        if parsed_m.kind == "folder" and not parsed_m.sub_id:
-                            listing = await probe_mega(safe_mega_u, bin_dir)
-                            matched_node = _match_ccv_folder_node(listing.nodes, ccv_post, filename_hint)
-                            if matched_node is None:
-                                host_embed_errs.append("Mega: episodio no encontrado en carpeta")
-                                ccv_errs.append("Mega: episodio no encontrado en carpeta")
-                                return None
-                            clean_nd_name = "".join(
-                                c if c.isalnum() or c in " -_.()[]" else "_" for c in (matched_node.name or "episodio.mkv")
-                            ).strip(" .") or "episodio.mkv"
-                            async with MegaClient(bin_dir=bin_dir) as cli:
-                                downloaded_p = await cli.download_node(
-                                    matched_node, dest_dir / clean_nd_name, cancel_event, on_progress
-                                )
-                        else:
-                            downloaded_p = await download_mega_url(
-                                safe_mega_u, dest_dir, cancel_event, on_progress, bin_dir
-                            )
-                    else:
-                        target_host_u = host_u
-                        h_kind = identify_file_host(host_u)
-                        if h_kind == "megaup" and "/folder/" in host_u.lower():
-                            folder_mu = await expand_host_folder(_validate_external_url(host_u), bin_dir)
-                            if folder_mu and folder_mu.items:
-                                matched_mu = _match_ccv_folder_node(folder_mu.items, ccv_post, filename_hint)
-                                if matched_mu is None:
-                                    host_embed_errs.append("MegaUp: episodio no encontrado en carpeta")
-                                    ccv_errs.append("MegaUp: episodio no encontrado en carpeta")
-                                    return None
-                                target_host_u = matched_mu.url
-                        downloaded_p = await _download_host_with_recovery(
-                            target_host_u,
-                            host_hint=identify_file_host(target_host_u) or h_kind or "",
-                            cur_headers=extra_headers,
-                            cur_filename_hint=filename_hint or "compucalitv.mkv",
-                        )
+                    group_urls = part_groups.get(host_u.strip(), [host_u])
+                    for g_u in group_urls:
+                        attempted_urls.add(g_u.strip())
 
+                    if len(group_urls) > 1:
+                        parts_dir = dest_dir / f"parts_{secrets.token_hex(3)}"
+                        shutil.rmtree(parts_dir, ignore_errors=True)
+                        parts_dir.mkdir(parents=True, exist_ok=True)
+                        part_files: list[Path] = []
+                        try:
+                            for idx_p, p_u in enumerate(group_urls, 1):
+                                await _emit_stage(
+                                    f"Descargando {_src_label(host_u)} · Parte {idx_p}/{len(group_urls)}"
+                                )
+                                p_name_hint = Path(unquote(urlparse(p_u).path)).name or f"parte_{idx_p}.rar"
+                                part_p = await _download_single_host_file(
+                                    p_u,
+                                    target_dir=parts_dir,
+                                    part_idx=idx_p,
+                                    total_parts=len(group_urls),
+                                    hint_override=p_name_hint,
+                                )
+                                head_b = part_p.read_bytes()[:96].lstrip().lower()
+                                if head_b.startswith((b"<!doctype", b"<html", b"<head", b"<title", b"<?xml")):
+                                    part_p.unlink(missing_ok=True)
+                                    raise HtmlInsteadOfFileError(
+                                        f"la parte {idx_p}/{len(group_urls)} devolvió HTML en lugar del archivo"
+                                    )
+                                part_files.append(part_p)
+                            first_arc = next((p for p in part_files if is_archive_file(p)), part_files[0])
+                            extracted_vid = await _extract_ccv_archive_video(first_arc, cleanup_dir=parts_dir)
+                            if extracted_vid is None:
+                                msg_arc = f"{_src_label(host_u)} ({len(group_urls)} partes): archivo comprimido sin video válido"
+                                ccv_errs.append(msg_arc)
+                                host_embed_errs.append(msg_arc)
+                            return extracted_vid
+                        except Exception:
+                            shutil.rmtree(parts_dir, ignore_errors=True)
+                            raise
+
+                    await _emit_stage(f"Probando servidor {_src_label(host_u)}...")
+                    downloaded_p = await _download_single_host_file(host_u)
                     if downloaded_p is not None and is_archive_file(downloaded_p) and ccv_post.post_type in {"movies", "episodes"}:
                         extracted_vid = await _extract_ccv_archive_video(downloaded_p)
                         if extracted_vid is None:
@@ -3156,6 +3584,7 @@ async def download_from_url(
                     return None
 
             async def _try_ccv_magnet(mag_u: str) -> Path | None:
+                attempted_urls.add(mag_u.strip())
                 try:
                     def _free_b() -> int:
                         return max(0, int(shutil.disk_usage(dest_dir).free) - 512 * 1024 * 1024)
@@ -3195,28 +3624,33 @@ async def download_from_url(
                 if res is not None:
                     return _apply_curated_filename(res, ccv_post.title, filename_hint)
             for e_u in embeds[:max_embeds]:
+                attempted_urls.add(e_u.strip())
+                await _emit_stage(f"Probando reproductor {_src_label(e_u)}...")
                 res = await _try_ccv_embed(e_u)
                 if res is not None:
                     return _apply_curated_filename(res, ccv_post.title, filename_hint)
             for mag_u in magnet_urls[:max_magnets]:
+                await _emit_stage("Probando respaldo Magnet...")
                 res = await _try_ccv_magnet(mag_u)
                 if res is not None:
                     return _apply_curated_filename(res, ccv_post.title, filename_hint)
 
             if host_embed_errs:
-                summary_err = " · ".join(host_embed_errs[:2])
+                summary_err = " · ".join(host_embed_errs[:4])
                 if magnet_errs:
                     summary_err += " (+ magnet sin semillas)"
-                tail_ccv = summary_err[:240]
+                tail_ccv = summary_err[:320]
             elif ccv_errs:
-                tail_ccv = ccv_errs[-1][:220]
+                tail_ccv = ccv_errs[-1][:240]
             elif pref_prov and pref_prov != "auto":
                 tail_ccv = f"sin fuentes en {format_compucali_provider_label(pref_prov)}"
             elif max_height:
                 tail_ccv = f"sin fuentes disponibles en {max_height}p"
             else:
                 tail_ccv = "sin fuentes disponibles"
-            raise RuntimeError(f"No se pudo descargar '{ccv_post.title}' desde CompucaliTV ({tail_ccv}).")
+            ccv_exc = RuntimeError(f"No se pudo descargar '{ccv_post.title}' desde CompucaliTV ({tail_ccv}).")
+            ccv_exc.attempted_urls = sorted(attempted_urls)  # type: ignore[attr-defined]
+            raise ccv_exc
 
     if is_animeyt_url(url):
         ayt_post = await fetch_animeyt_post(url)

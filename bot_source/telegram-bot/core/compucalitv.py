@@ -9,11 +9,13 @@ import logging
 import re
 import time
 import unicodedata
+import weakref
 from typing import Any
 from urllib.parse import unquote, urlencode, urlparse
 
 import aiohttp
 
+from core import net_guard
 from core.ffmpeg_bootstrap import has_curl_cffi
 from core.host_extractors import identify_file_host, is_host_cooling_down, sort_urls_by_host_health
 from core.web_sniffer import _validate_external_url
@@ -104,6 +106,8 @@ class CompucaliPost:
     season_number: int = 0
     episode_number: int = 0
     series_title: str = ""
+    series_slug: str = ""
+    series_url: str = ""
     genres: list[str] = field(default_factory=list)
     languages: list[str] = field(default_factory=list)
     servers: list[str] = field(default_factory=list)
@@ -309,6 +313,26 @@ def clear_compucalitv_cache() -> None:
     _SEARCH_CACHE.clear()
 
 
+_CCV_CURL_SESSIONS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
+
+
+async def _get_ccv_curl_session() -> Any | None:
+    if not has_curl_cffi():
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    sess = _CCV_CURL_SESSIONS.get(loop)
+    if sess is not None and not getattr(sess, "_closed", False):
+        return sess
+    from curl_cffi.requests import AsyncSession
+
+    sess = AsyncSession(impersonate="chrome", timeout=18)
+    _CCV_CURL_SESSIONS[loop] = sess
+    return sess
+
+
 async def _fetch_api_json(
     path: str,
     params: dict[str, Any] | None = None,
@@ -321,37 +345,193 @@ async def _fetch_api_json(
         "Accept": "application/json, text/plain, */*",
         "Referer": f"{COMPUCALI_BASE}/",
     }
+    await net_guard.acquire_domain_slot(url, min_delay_override=0.12)
+    cookies_dict = net_guard.get_cookies_for_url(url)
 
-    if session is not None:
-        try:
-            async with session.get(url, headers=hdrs, allow_redirects=True) as resp:
-                if resp.status < 400:
-                    return await resp.json(content_type=None)
-        except Exception as exc:
-            logger.debug("aiohttp pool compucalitv error en %s: %s", path, exc)
+    def _looks_blocked(status_code: int, body_txt: str = "") -> bool:
+        if status_code in (403, 429, 503):
+            return True
+        low = (body_txt or "")[:600].lower()
+        return "just a moment" in low or "cf-browser-verification" in low or "attention required" in low
 
+    for proxy_round in range(2):
+        active_proxy = net_guard.get_active_proxy(url)
+        if has_curl_cffi():
+            try:
+                c_sess = await _get_ccv_curl_session()
+                if c_sess is not None:
+                    req_kw: dict[str, Any] = {"headers": hdrs, "allow_redirects": True}
+                    if active_proxy:
+                        req_kw["proxy"] = active_proxy
+                    if cookies_dict:
+                        req_kw["cookies"] = cookies_dict
+                    resp = await c_sess.get(url, **req_kw)
+                    if resp.status_code < 400:
+                        try:
+                            data = resp.json()
+                            if isinstance(data, dict):
+                                net_guard.report_domain_success(url)
+                                return data
+                        except Exception:
+                            pass
+                    if _looks_blocked(resp.status_code, getattr(resp, "text", "") or ""):
+                        net_guard.report_domain_block(url, status_code=resp.status_code, reason=f"API {path}")
+                        nxt = net_guard.rotate_proxy(active_proxy, reason=f"CompucaliTV HTTP {resp.status_code}")
+                        if nxt and nxt != active_proxy and proxy_round == 0:
+                            continue
+            except Exception as exc:
+                logger.debug("curl_cffi compucalitv error en %s: %s", path, exc)
+
+        aio_proxy = (
+            active_proxy
+            if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
+            else None
+        )
+        if session is not None:
+            try:
+                get_kw: dict[str, Any] = {"headers": hdrs, "allow_redirects": True}
+                if aio_proxy:
+                    get_kw["proxy"] = aio_proxy
+                if cookies_dict:
+                    get_kw["cookies"] = cookies_dict
+                async with session.get(url, **get_kw) as resp:
+                    if resp.status < 400:
+                        data = await resp.json(content_type=None)
+                        if isinstance(data, dict):
+                            net_guard.report_domain_success(url)
+                            return data
+                    elif _looks_blocked(resp.status):
+                        net_guard.report_domain_block(url, status_code=resp.status, reason=f"API {path}")
+                        nxt = net_guard.rotate_proxy(active_proxy, reason=f"CompucaliTV HTTP {resp.status}")
+                        if nxt and nxt != active_proxy and proxy_round == 0:
+                            continue
+            except Exception as exc:
+                logger.debug("aiohttp pool compucalitv error en %s: %s", path, exc)
+        else:
+            try:
+                timeout = aiohttp.ClientTimeout(total=18)
+                async with aiohttp.ClientSession(timeout=timeout, headers=hdrs, cookies=cookies_dict or None) as sess:
+                    get_kw2: dict[str, Any] = {"allow_redirects": True}
+                    if aio_proxy:
+                        get_kw2["proxy"] = aio_proxy
+                    async with sess.get(url, **get_kw2) as resp:
+                        if resp.status < 400:
+                            data = await resp.json(content_type=None)
+                            if isinstance(data, dict):
+                                net_guard.report_domain_success(url)
+                                return data
+                        elif _looks_blocked(resp.status):
+                            net_guard.report_domain_block(url, status_code=resp.status, reason=f"API {path}")
+                            nxt = net_guard.rotate_proxy(active_proxy, reason=f"CompucaliTV HTTP {resp.status}")
+                            if nxt and nxt != active_proxy and proxy_round == 0:
+                                continue
+            except Exception as exc:
+                logger.debug("aiohttp compucalitv error en %s: %s", path, exc)
+        break
+    return None
+
+
+async def _fetch_post_from_html(url: str) -> CompucaliPost | None:
+    """Respaldo HTML directo si /api/rest/single falla o está bloqueado."""
+    safe_url = _validate_external_url(url)
+    hdrs = {"User-Agent": _UA, "Referer": f"{COMPUCALI_BASE}/", "Accept-Language": "es-ES,es;q=0.9"}
+    cookies_dict = net_guard.get_cookies_for_url(safe_url)
+    active_proxy = net_guard.get_active_proxy(safe_url)
+    html_txt = ""
+    status_code = 0
     if has_curl_cffi():
         try:
             from curl_cffi.requests import AsyncSession
 
             async with AsyncSession(impersonate="chrome", timeout=18) as sess:
-                resp = await sess.get(url, headers=hdrs, allow_redirects=True)
-                if resp.status_code < 400:
-                    return resp.json()
+                kw: dict[str, Any] = {"headers": hdrs, "allow_redirects": True}
+                if active_proxy:
+                    kw["proxy"] = active_proxy
+                if cookies_dict:
+                    kw["cookies"] = cookies_dict
+                resp = await sess.get(safe_url, **kw)
+                status_code = int(resp.status_code)
+                if status_code < 400:
+                    html_txt = resp.text or ""
         except Exception as exc:
-            logger.debug("curl_cffi compucalitv fallback en %s: %s", path, exc)
-
-    if session is None:
+            logger.debug("Fallback HTML curl_cffi compucalitv falló (%s): %s", safe_url[:60], exc)
+    if not html_txt:
+        aio_proxy = (
+            active_proxy
+            if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
+            else None
+        )
         try:
             timeout = aiohttp.ClientTimeout(total=18)
-            async with aiohttp.ClientSession(timeout=timeout, headers=hdrs) as sess:
-                async with sess.get(url, allow_redirects=True) as resp:
-                    if resp.status >= 400:
-                        return None
-                    return await resp.json(content_type=None)
+            async with aiohttp.ClientSession(timeout=timeout, headers=hdrs, cookies=cookies_dict or None) as sess:
+                kw2: dict[str, Any] = {"allow_redirects": True}
+                if aio_proxy:
+                    kw2["proxy"] = aio_proxy
+                async with sess.get(safe_url, **kw2) as resp:
+                    status_code = int(resp.status)
+                    if status_code < 400:
+                        html_txt = await resp.text(errors="replace")
         except Exception as exc:
-            logger.debug("aiohttp compucalitv error en %s: %s", path, exc)
-    return None
+            logger.debug("Fallback HTML aiohttp compucalitv falló (%s): %s", safe_url[:60], exc)
+            return None
+    if not html_txt or "just a moment" in html_txt[:600].lower():
+        return None
+
+    pt_hint, slug = parse_compucalitv_url(safe_url)
+    m_title = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', html_txt, re.IGNORECASE)
+    if not m_title:
+        m_title = re.search(r"<h1[^>]*>(.*?)</h1>", html_txt, re.IGNORECASE | re.DOTALL)
+    if not m_title:
+        m_title = re.search(r"<title>(.*?)</title>", html_txt, re.IGNORECASE | re.DOTALL)
+    raw_t = re.sub(r"<[^>]+>", "", m_title.group(1)) if m_title else (slug or "CompucaliTV")
+    title = html.unescape(raw_t).split(" - CompucaliTV")[0].split(" | CompucaliTV")[0].strip()
+
+    m_poster = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', html_txt, re.IGNORECASE)
+    poster = html.unescape(m_poster.group(1).strip()) if m_poster else ""
+    m_desc = re.search(r'<meta[^>]+(?:property=["\']og:description["\']|name=["\']description["\'])[^>]+content=["\']([^"\']+)["\']', html_txt, re.IGNORECASE)
+    overview = html.unescape(m_desc.group(1).strip()) if m_desc else ""
+
+    player_sources: list[CompucaliPlayerSource] = []
+    seen_embeds: set[str] = set()
+    for m_ifr in re.finditer(r'<iframe[^>]+(?:src|data-src)=["\'](https?://[^"\']+)["\']', html_txt, re.IGNORECASE):
+        eu = html.unescape(m_ifr.group(1).strip())
+        if eu not in seen_embeds and not is_compucalitv_url(eu) and "youtube" not in eu.lower():
+            seen_embeds.add(eu)
+            player_sources.append(CompucaliPlayerSource(url=eu))
+
+    downloads: list[CompucaliDownloadSource] = []
+    seen_dl: set[str] = set()
+    for m_a in re.finditer(r'href=["\']((?:https?://|magnet:\?)[^"\']+)["\']', html_txt, re.IGNORECASE):
+        du = html.unescape(m_a.group(1).strip())
+        if du in seen_dl or is_compucalitv_url(du):
+            continue
+        fhost = "magnet" if du.lower().startswith("magnet:?") else (identify_file_host(du) or "")
+        if not fhost:
+            continue
+        seen_dl.add(du)
+        h_hint = 0
+        m_res = re.search(r"(?<![a-z0-9])(2160p?|4k|1440p?|1080p?|720p?|480p?|360p?)(?![a-z0-9])", unquote(du).lower())
+        if m_res:
+            h_hint = _parse_resolution_height(m_res.group(1), "")
+        downloads.append(CompucaliDownloadSource(url=du, provider=fhost, height=h_hint))
+
+    if not player_sources and not downloads:
+        return None
+    m_yr = re.search(r"((?:19|20)\d{2})", title)
+    return CompucaliPost(
+        post_id=0,
+        title=title,
+        original_title="",
+        slug=slug,
+        post_type=pt_hint or "movies",
+        url=safe_url,
+        overview=overview,
+        year=m_yr.group(1) if m_yr else "",
+        poster_url=poster,
+        servers=sorted({d.provider for d in downloads if d.provider}),
+        player_sources=player_sources,
+        downloads=downloads,
+    )
 
 
 def _build_search_terms(query: str) -> list[str]:
@@ -588,17 +768,30 @@ async def fetch_compucalitv_post(url: str, *, force_refresh: bool = False) -> Co
     resolved_type = pt_hint or "movies"
 
     timeout = aiohttp.ClientTimeout(total=18)
-    connector = aiohttp.TCPConnector(limit=4)
+    connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=300)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as sess:
-        for pt in type_candidates:
-            resp = await _fetch_api_json("/single", {"post_name": slug, "post_type": pt}, session=sess)
+        if len(type_candidates) == 1:
+            resp = await _fetch_api_json("/single", {"post_name": slug, "post_type": type_candidates[0]}, session=sess)
             if resp and not resp.get("error") and isinstance(resp.get("data"), dict):
                 raw_single = resp["data"]
-                resolved_type = pt
-                break
+                resolved_type = type_candidates[0]
+        else:
+            resps = await asyncio.gather(
+                *(_fetch_api_json("/single", {"post_name": slug, "post_type": pt}, session=sess) for pt in type_candidates),
+                return_exceptions=True,
+            )
+            for pt, resp in zip(type_candidates, resps):
+                if isinstance(resp, dict) and not resp.get("error") and isinstance(resp.get("data"), dict):
+                    raw_single = resp["data"]
+                    resolved_type = pt
+                    break
 
         if not raw_single:
-            return None
+            html_post = await _fetch_post_from_html(url)
+            if html_post is not None:
+                _prune_cache(_POST_CACHE, _POST_TTL_SEC)
+                _POST_CACHE[cache_key] = (time.monotonic(), html_post)
+            return html_post
 
         # /single para post_type=episodes devuelve {"episode": {...}, "serie": {...}}
         serie_data: dict[str, Any] = {}
@@ -705,6 +898,10 @@ async def fetch_compucalitv_post(url: str, *, force_refresh: bool = False) -> Co
     languages = sorted(list({dl.lang for dl in downloads if dl.lang}))
     servers = sorted(list({dl.provider for dl in downloads if dl.provider}))
 
+    serie_slug = str(serie_data.get("slug") or "").strip() if serie_data else ""
+    serie_type = str(serie_data.get("type") or ("animes" if resolved_type == "animes" else "tvshows")).strip() if serie_data else ""
+    serie_url = build_compucalitv_url(serie_type, serie_slug) if serie_slug else ""
+
     post = CompucaliPost(
         post_id=post_id,
         title=title,
@@ -721,6 +918,8 @@ async def fetch_compucalitv_post(url: str, *, force_refresh: bool = False) -> Co
         season_number=_safe_int(single_data.get("season_number")),
         episode_number=_safe_int(single_data.get("episode_number")),
         series_title=str(serie_data.get("title") or "").strip(),
+        series_slug=serie_slug,
+        series_url=serie_url,
         genres=genres,
         languages=languages,
         servers=servers,
@@ -778,9 +977,8 @@ async def probe_compucalitv_series_stats(
             untagged_sizes.append(dl.size_bytes)
 
     for ps in all_players:
-        h = ps.height or 1080
-        if h > 0:
-            heights_seen.add(h)
+        if ps.height > 0:
+            heights_seen.add(ps.height)
 
     sorted_heights = sorted(heights_seen, reverse=True)
     resolutions = [f"{h}p" for h in sorted_heights]
@@ -891,6 +1089,43 @@ def _height_bucket_and_sort(h: int, max_height: int | None) -> tuple[int, int]:
     return (1, 0)
 
 
+_PART_RAR_RE = re.compile(r"^(.+?)\.part0*(\d+)\.rar$", re.IGNORECASE)
+_PART_EXT_SEQ_RE = re.compile(r"^(.+?\.(?:zip|7z|rar|tar))\.0*(\d{1,3})$", re.IGNORECASE)
+_PART_PLAIN_SEQ_RE = re.compile(r"^(.+?)\.0*(\d{3})$", re.IGNORECASE)
+_PART_Z_RE = re.compile(r"^(.+?)\.z(\d{2})$", re.IGNORECASE)
+_PART_R_RE = re.compile(r"^(.+?)\.r(\d{2})$", re.IGNORECASE)
+_PART_WORD_RE = re.compile(r"^(.+?)[._\s-]+part(?:e)?[._\s-]*0*(\d{1,2})(\.(?:rar|zip|7z))$", re.IGNORECASE)
+
+
+def extract_multipart_part_info(url: str, filename: str = "") -> tuple[str, int, str] | None:
+    """Si la URL o nombre apunta a un volumen dividido, devuelve (stem_base, part_num, fname)."""
+    parsed = urlparse((url or "").strip())
+    raw_seg = unquote(parsed.path.rstrip("/").rsplit("/", 1)[-1])
+    if raw_seg in {"", "file", "download"} and len([s for s in parsed.path.split("/") if s]) >= 2:
+        raw_seg = unquote([s for s in parsed.path.split("/") if s][-2])
+    if (not raw_seg or "." not in raw_seg) and filename:
+        raw_seg = filename.strip().replace("\\", "/").rsplit("/", 1)[-1]
+    if not raw_seg or "." not in raw_seg:
+        return None
+    for pat in (_PART_RAR_RE, _PART_EXT_SEQ_RE, _PART_PLAIN_SEQ_RE):
+        m = pat.match(raw_seg)
+        if m:
+            return m.group(1).lower(), int(m.group(2)), raw_seg
+    m_z = _PART_Z_RE.match(raw_seg)
+    if m_z:
+        return f"{m_z.group(1).lower()}.zip", int(m_z.group(2)) + 1, raw_seg
+    m_r = _PART_R_RE.match(raw_seg)
+    if m_r:
+        return f"{m_r.group(1).lower()}.rar", int(m_r.group(2)) + 2, raw_seg
+    m_w = _PART_WORD_RE.match(raw_seg)
+    if m_w:
+        return f"{m_w.group(1).lower()}{m_w.group(3).lower()}", int(m_w.group(2)), raw_seg
+    low_seg = raw_seg.lower()
+    if low_seg.endswith((".zip", ".rar")):
+        return f"{low_seg}", 1, raw_seg
+    return None
+
+
 @dataclass(slots=True)
 class CompucaliServerCandidate:
     index: int
@@ -905,6 +1140,88 @@ class CompucaliServerCandidate:
     quality: str = ""
     matches_height: bool = True
     button_label: str = ""
+    part_urls: tuple[str, ...] = ()
+    total_parts: int = 1
+
+
+def group_compucalitv_host_sources(
+    downloads: list[CompucaliDownloadSource],
+) -> list[tuple[CompucaliDownloadSource, tuple[str, ...], int]]:
+    """Agrupa enlaces multiparte (.part1/.part2, .001/.002) del mismo proveedor y altura."""
+    raw_hosts: list[CompucaliDownloadSource] = [
+        dl for dl in downloads
+        if dl.url.strip().startswith(("http://", "https://"))
+    ]
+    groups: dict[tuple[str, str, int], list[tuple[int, CompucaliDownloadSource]]] = {}
+    singles: list[tuple[int, CompucaliDownloadSource]] = []
+
+    for pos, dl in enumerate(raw_hosts):
+        u = dl.url.strip()
+        fhost = (dl.provider or identify_file_host(u) or (urlparse(u).hostname or "")).lower()
+        pinfo = extract_multipart_part_info(u)
+        if pinfo is not None:
+            stem_key, pnum, fname = pinfo
+            low_fn = fname.lower()
+            is_explicit_part = bool(
+                _PART_RAR_RE.match(low_fn)
+                or _PART_EXT_SEQ_RE.match(low_fn)
+                or _PART_PLAIN_SEQ_RE.match(low_fn)
+                or _PART_Z_RE.match(low_fn)
+                or _PART_R_RE.match(low_fn)
+                or _PART_WORD_RE.match(low_fn)
+            )
+            if is_explicit_part:
+                groups.setdefault((fhost, stem_key, int(dl.height or 0)), []).append((pnum, dl))
+                continue
+            # .zip/.rar base: puede acompañar a .z01/.r00
+            z_or_r_key = (fhost, low_fn, int(dl.height or 0))
+            if z_or_r_key in groups:
+                groups[z_or_r_key].append((1, dl))
+                continue
+        singles.append((pos, dl))
+
+    # Reasignar archivos base .zip/.rar que tengan compañeros .z01/.r00 vistos después
+    remaining_singles: list[tuple[int, CompucaliDownloadSource]] = []
+    for pos, dl in singles:
+        u = dl.url.strip()
+        fhost = (dl.provider or identify_file_host(u) or (urlparse(u).hostname or "")).lower()
+        pinfo = extract_multipart_part_info(u)
+        if pinfo is not None:
+            z_or_r_key = (fhost, pinfo[2].lower(), int(dl.height or 0))
+            if z_or_r_key in groups:
+                groups[z_or_r_key].append((1, dl))
+                continue
+        remaining_singles.append((pos, dl))
+
+    out: list[tuple[CompucaliDownloadSource, tuple[str, ...], int]] = []
+    for _, dl in remaining_singles:
+        out.append((dl, (dl.url.strip(),), 1))
+
+    for g_items in groups.values():
+        g_items.sort(key=lambda item: item[0])
+        urls_ordered: list[str] = []
+        seen_u: set[str] = set()
+        total_sz = 0
+        for _, dl in g_items:
+            u = dl.url.strip()
+            if u not in seen_u:
+                seen_u.add(u)
+                urls_ordered.append(u)
+                total_sz += int(dl.size_bytes or 0)
+        head_dl = g_items[0][1]
+        rep_dl = CompucaliDownloadSource(
+            url=urls_ordered[0],
+            quality=head_dl.quality,
+            resolution=head_dl.resolution,
+            size_label=head_dl.size_label if len(urls_ordered) == 1 else "",
+            size_bytes=total_sz or head_dl.size_bytes,
+            format_name=head_dl.format_name,
+            provider=head_dl.provider,
+            lang=head_dl.lang,
+            height=head_dl.height,
+        )
+        out.append((rep_dl, tuple(urls_ordered), len(urls_ordered)))
+    return out
 
 
 def rank_compucalitv_sources(
@@ -915,7 +1232,7 @@ def rank_compucalitv_sources(
     def _embed_priority(src: CompucaliPlayerSource) -> tuple[int, int, int]:
         low = src.url.lower()
         host_prio = 0 if "vimeos" in low else (1 if "videoapp" in low else 2)
-        h = src.height or 1080
+        h = src.height or 0
         hb, hs = _height_bucket_and_sort(h, max_height)
         return (hb, hs, host_prio)
 
@@ -928,22 +1245,23 @@ def rank_compucalitv_sources(
     direct_hosts: list[tuple[int, int, int, int, str]] = []
     magnets_ranked: list[tuple[int, int, int, str]] = []
 
-    for dl in post.downloads:
+    for dl, _purls, _nparts in group_compucalitv_host_sources(post.downloads):
         u = dl.url.strip()
-        if not u:
-            continue
         h_val = dl.height or 0
         hb, hs = _height_bucket_and_sort(h_val, max_height)
-        if u.lower().startswith("magnet:?"):
-            magnets_ranked.append((hb, hs, -int(dl.size_bytes or 0), u))
-            continue
-        if not u.startswith(("http://", "https://")):
-            continue
         fhost = identify_file_host(u)
         prio = _HOST_PRIO_ORDER.get(fhost, 10) if fhost else 25
         low_u = u.lower()
         is_folder_link = 1 if ("/folder/" in low_u or "/dir/" in low_u) else 0
         direct_hosts.append((hb, hs, is_folder_link, prio, u))
+
+    for dl in post.downloads:
+        u = dl.url.strip()
+        if not u or not u.lower().startswith("magnet:?"):
+            continue
+        h_val = dl.height or 0
+        hb, hs = _height_bucket_and_sort(h_val, max_height)
+        magnets_ranked.append((hb, hs, -int(dl.size_bytes or 0), u))
 
     direct_hosts.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
     seen_hosts: list[str] = []
@@ -991,12 +1309,18 @@ def list_compucalitv_server_candidates(
     exclude_urls: set[str] | None = None,
     sort_health: bool = True,
 ) -> list[CompucaliServerCandidate]:
-    """Construye catálogo estructurado de servidores (directos, embeds y magnets) ordenado por calidad."""
+    """Construye catálogo estructurado de servidores (directos, multiparte, embeds y magnets) ordenado por calidad."""
     embeds, host_urls, magnet_urls = rank_compucalitv_sources(post, max_height=max_height)
     if sort_health and host_urls:
         host_urls = sort_compucalitv_hosts_by_health(host_urls, post, max_height=max_height)
 
     excluded = {str(u).strip() for u in (exclude_urls or set()) if str(u).strip()}
+    grouped_by_head: dict[str, tuple[CompucaliDownloadSource, tuple[str, ...], int]] = {}
+    for rep_dl, purls, nparts in group_compucalitv_host_sources(post.downloads):
+        u = rep_dl.url.strip()
+        if u and u not in grouped_by_head:
+            grouped_by_head[u] = (rep_dl, purls, nparts)
+
     dl_by_url: dict[str, CompucaliDownloadSource] = {}
     for dl in post.downloads:
         u = dl.url.strip()
@@ -1008,7 +1332,7 @@ def list_compucalitv_server_candidates(
         if u and u not in ps_by_url:
             ps_by_url[u] = ps
 
-    raw_entries: list[tuple[tuple[int, int, int], CompucaliServerCandidate]] = []
+    raw_entries: list[tuple[tuple[int, int, int, int], CompucaliServerCandidate]] = []
     seen: set[str] = set()
 
     def _is_match(h: int, is_embed: bool = False) -> bool:
@@ -1016,12 +1340,15 @@ def list_compucalitv_server_candidates(
             return True
         if h > 0:
             return h == max_height
-        return False if not is_embed else (max_height >= 720)
+        return False
 
-    def _fmt_btn(kind: str, label: str, h: int, sz_lbl: str, sz_b: int) -> str:
+    def _fmt_btn(kind: str, label: str, h: int, sz_lbl: str, sz_b: int, nparts: int = 1) -> str:
         res_t = f" · {h}p" if h > 0 else ""
+        parts_t = f" · {nparts}p" if nparts > 1 else ""
+        if nparts > 1:
+            parts_t = f" · {nparts} partes"
         sz_t = ""
-        if sz_lbl:
+        if sz_lbl and nparts <= 1:
             sz_t = f" · {sz_lbl}"
         elif sz_b > 0:
             sz_t = f" · {sz_b / (1024**3):.1f} GB" if sz_b >= 1024**3 else f" · {max(1, round(sz_b / (1024**2)))} MB"
@@ -1029,13 +1356,16 @@ def list_compucalitv_server_candidates(
             return f"▶️ {label} (Embed){res_t}"[:46]
         if kind == "magnet":
             return f"🧲 Magnet{res_t}{sz_t}"[:46]
-        return f"🟢 {label}{res_t}{sz_t}"[:46]
+        return f"🟢 {label}{res_t}{parts_t}{sz_t}"[:46]
 
     for pos, u in enumerate(host_urls):
-        if u in excluded or u in seen:
+        ginfo = grouped_by_head.get(u)
+        purls = ginfo[1] if ginfo else (u,)
+        nparts = ginfo[2] if ginfo else 1
+        if u in seen or any(pu in excluded for pu in purls):
             continue
         seen.add(u)
-        dl = dl_by_url.get(u)
+        dl = ginfo[0] if ginfo else dl_by_url.get(u)
         h = int(dl.height if dl else 0)
         hb, hs = _height_bucket_and_sort(h, max_height)
         prov = (dl.provider if dl else "") or identify_file_host(u) or (urlparse(u).hostname or "").lower()
@@ -1054,7 +1384,9 @@ def list_compucalitv_server_candidates(
             lang=str(dl.lang if dl else ""),
             quality=str(dl.quality if dl else ""),
             matches_height=_is_match(h, False),
-            button_label=_fmt_btn("host", lbl, h, sz_l, sz_b),
+            button_label=_fmt_btn("host", lbl, h, sz_l, sz_b, nparts),
+            part_urls=purls,
+            total_parts=nparts,
         )
         raw_entries.append(((hb, hs, 0, pos), cand))
 
@@ -1064,7 +1396,7 @@ def list_compucalitv_server_candidates(
         seen.add(u)
         ps = ps_by_url.get(u)
         h = int((ps.height if ps else 0) or 0)
-        hb, hs = _height_bucket_and_sort(h or 1080, max_height)
+        hb, hs = _height_bucket_and_sort(h, max_height)
         prov = (urlparse(u).hostname or "").lower().removeprefix("www.")
         lbl = format_compucali_provider_label(prov, u)
         cand = CompucaliServerCandidate(

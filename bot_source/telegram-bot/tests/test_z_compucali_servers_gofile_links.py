@@ -889,5 +889,488 @@ class TestGoFileSingleStreamAndDirectLinks(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(calls, 1)
 
 
+class TestCompucaliDeepFixes(unittest.IsolatedAsyncioTestCase):
+    def test_multipart_grouping_excludes_entire_group_and_formats_label(self) -> None:
+        post = CompucaliPost(
+            post_id=301,
+            title="Pelicula Split (2024)",
+            original_title="Pelicula Split",
+            slug="pelicula-split-2024",
+            post_type="movies",
+            url="https://compucalitv.tv/peliculas/pelicula-split-2024",
+            downloads=[
+                CompucaliDownloadSource(
+                    url="https://www.mediafire.com/file/id2/Pelicula.1080p.part2.rar/file",
+                    quality="1080p",
+                    resolution="1080p",
+                    provider="mediafire",
+                    height=1080,
+                ),
+                CompucaliDownloadSource(
+                    url="https://www.mediafire.com/file/id1/Pelicula.1080p.part1.rar/file",
+                    quality="1080p",
+                    resolution="1080p",
+                    provider="mediafire",
+                    height=1080,
+                ),
+                CompucaliDownloadSource(
+                    url="https://pixeldrain.com/u/pd720solo",
+                    quality="720p",
+                    resolution="720p",
+                    provider="pixeldrain",
+                    height=720,
+                ),
+            ],
+        )
+        cands = list_compucalitv_server_candidates(post, max_height=1080, sort_health=False)
+        mf_cands = [c for c in cands if c.provider == "mediafire"]
+        self.assertEqual(len(mf_cands), 1)
+        self.assertEqual(mf_cands[0].total_parts, 2)
+        self.assertEqual(
+            mf_cands[0].part_urls,
+            (
+                "https://www.mediafire.com/file/id1/Pelicula.1080p.part1.rar/file",
+                "https://www.mediafire.com/file/id2/Pelicula.1080p.part2.rar/file",
+            ),
+        )
+        self.assertIn("2 partes", mf_cands[0].button_label)
+
+        filtered = list_compucalitv_server_candidates(
+            post,
+            max_height=1080,
+            exclude_urls={"https://www.mediafire.com/file/id1/Pelicula.1080p.part1.rar/file"},
+            sort_health=False,
+        )
+        self.assertFalse(any(c.provider == "mediafire" for c in filtered))
+        self.assertEqual([c.provider for c in filtered], ["pixeldrain"])
+
+    async def test_probe_url_info_does_not_fabricate_1080p_or_480p_and_shows_parent_series_btn(self) -> None:
+        post = CompucaliPost(
+            post_id=302,
+            title="Serie 1x01",
+            original_title="Serie",
+            slug="serie-1x01",
+            post_type="episodes",
+            url="https://compucalitv.tv/episodios/serie-1x01",
+            series_slug="mi-serie",
+            series_url="https://compucalitv.tv/series/mi-serie",
+            downloads=[],
+            player_sources=[
+                CompucaliPlayerSource(url="https://vimeos.net/embed-a.html", lang="LAT", quality="HD", height=0),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(uploader, "fetch_compucalitv_post", AsyncMock(return_value=post)):
+                probe = await uploader.probe_url_info(post.url, Path(td))
+        self.assertEqual(probe.qualities, [])
+        self.assertTrue(probe.rescued_by_playwright)
+
+        kb = ui_helpers.build_url_quality_keyboard(
+            "jobxyz",
+            probe.qualities,
+            has_parent_series=bool(post.series_url),
+        )
+        all_cbs = [b.callback_data for r in kb.inline_keyboard for b in r]
+        self.assertIn("urlq:series:jobxyz", all_cbs)
+
+    async def test_multipart_host_download_extracts_video_and_mega_movie_folder_skips_sample(self) -> None:
+        post_mp = CompucaliPost(
+            post_id=303,
+            title="Batman Multipart (2023)",
+            original_title="Batman Multipart",
+            slug="batman-multipart",
+            post_type="movies",
+            url="https://compucalitv.tv/peliculas/batman-multipart",
+            downloads=[
+                CompucaliDownloadSource(
+                    url="https://www.mediafire.com/file/p1/Batman.part1.rar/file",
+                    quality="1080p",
+                    resolution="1080p",
+                    provider="mediafire",
+                    height=1080,
+                ),
+                CompucaliDownloadSource(
+                    url="https://www.mediafire.com/file/p2/Batman.part2.rar/file",
+                    quality="1080p",
+                    resolution="1080p",
+                    provider="mediafire",
+                    height=1080,
+                ),
+            ],
+        )
+        dl_order: list[str] = []
+        stages: list[str] = []
+
+        async def _fake_resolve(u, *_a, **_kw):
+            dl_order.append(u)
+            fname = "Batman.part1.rar" if "part1" in u else "Batman.part2.rar"
+            return SimpleNamespace(direct_url=f"https://cdn.example/{fname}", filename=fname, size_bytes=10, headers={})
+
+        async def _fake_stream(_u, out_p, *_a, **_kw):
+            out_p = Path(out_p)
+            out_p.write_bytes(b"Rar!\x1a\x07\x01\x00partdata")
+            return out_p
+
+        async def _fake_extract(arc_path, ext_dir, _bin_dir, password=None):
+            ext_dir = Path(ext_dir)
+            (ext_dir / "Batman_1080p.mkv").write_bytes(b"\x1a\x45\xdf\xa3realmkv")
+
+        async def _on_stage(txt: str):
+            stages.append(txt)
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td)
+            bin_d = dest / "bin"
+            bin_d.mkdir()
+            with (
+                patch.object(uploader, "fetch_compucalitv_post", AsyncMock(return_value=post_mp)),
+                patch.object(uploader, "resolve_host_link", side_effect=_fake_resolve),
+                patch.object(uploader, "_stream_direct_http_or_curl", side_effect=_fake_stream),
+                patch.object(uploader, "extract_archive", side_effect=_fake_extract),
+            ):
+                out_vid = await uploader.download_from_url(
+                    post_mp.url,
+                    dest,
+                    bin_d,
+                    cancel_event=asyncio.Event(),
+                    max_height=1080,
+                    on_stage=_on_stage,
+                )
+            self.assertTrue(out_vid.is_file())
+            self.assertEqual(len(dl_order), 2)
+            self.assertIn("part1", dl_order[0])
+            self.assertIn("part2", dl_order[1])
+            self.assertTrue(any("Parte 1/2" in s for s in stages))
+            self.assertTrue(any("Parte 2/2" in s for s in stages))
+
+        from core.mega_dl import MegaListing, MegaNode
+
+        sample_nd = MegaNode(handle="s1", name="sample.mkv", size=2_000_000, key=b"\x00" * 16, nonce=b"\x00" * 8)
+        sub_nd = MegaNode(handle="s2", name="subs.srt", size=50_000, key=b"\x00" * 16, nonce=b"\x00" * 8)
+        main_nd = MegaNode(handle="m1", name="Pelicula.1080p.mkv", size=2_500_000_000, key=b"\x00" * 16, nonce=b"\x00" * 8)
+        movie_post = CompucaliPost(
+            post_id=304,
+            title="Movie (2024)",
+            original_title="Movie",
+            slug="movie",
+            post_type="movies",
+            url="https://compucalitv.tv/peliculas/movie",
+            downloads=[
+                CompucaliDownloadSource(
+                    url="https://mega.nz/folder/AbCd1234#AAAAAAAAAAAAAAAAAAAAAA",
+                    quality="1080p",
+                    resolution="1080p",
+                    provider="mega",
+                    height=1080,
+                )
+            ],
+        )
+        picked_nodes: list[str] = []
+
+        class _FakeMegaCli:
+            def __init__(self, **_kw) -> None:
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+            async def download_node(self, node, out_p, *_a):
+                picked_nodes.append(node.name)
+                out_p = Path(out_p)
+                out_p.write_bytes(b"\x1a\x45\xdf\xa3megamkv")
+                return out_p
+
+        with tempfile.TemporaryDirectory() as td2:
+            dest2 = Path(td2)
+            bin2 = dest2 / "bin"
+            bin2.mkdir()
+            with (
+                patch.object(uploader, "fetch_compucalitv_post", AsyncMock(return_value=movie_post)),
+                patch.object(
+                    uploader,
+                    "probe_mega",
+                    AsyncMock(return_value=MegaListing(kind="folder", name="Movie", nodes=[sample_nd, sub_nd, main_nd])),
+                ),
+                patch.object(uploader, "MegaClient", _FakeMegaCli),
+            ):
+                mega_vid = await uploader.download_from_url(
+                    movie_post.url,
+                    dest2,
+                    bin2,
+                    cancel_event=asyncio.Event(),
+                    max_height=1080,
+                )
+            self.assertEqual(picked_nodes, ["Pelicula.1080p.mkv"])
+            self.assertTrue(mega_vid.is_file())
+
+    async def test_buzzheavier_and_1fichier_escalate_to_browser_instead_of_returning_html(self) -> None:
+        from core import host_extractors
+
+        with patch.object(
+            host_extractors,
+            "_http_get_text",
+            AsyncMock(return_value=(200, "<html><body><div id='dl'>Wait</div></body></html>", {}, "https://buzzheavier.com/abc123")),
+        ):
+            with self.assertRaises(host_extractors.BrowserDownloadRequiredError):
+                await host_extractors.resolve_host_link("https://buzzheavier.com/abc123")
+
+        with (
+            patch.object(
+                host_extractors,
+                "_http_get_text",
+                AsyncMock(return_value=(200, "<html><form method='post'><input name='adz' value='x'></form></html>", {}, "https://1fichier.com/?abc")),
+            ),
+            patch.object(
+                host_extractors,
+                "_http_post_form_text",
+                AsyncMock(return_value=(200, "<html><body>Still waiting countdown</body></html>", {}, "https://1fichier.com/?abc")),
+            ),
+        ):
+            with self.assertRaises(host_extractors.BrowserDownloadRequiredError):
+                await host_extractors.resolve_host_link("https://1fichier.com/?abc")
+
+    async def test_hls_aes128_iv_parsing_and_stream_segment_decryption(self) -> None:
+        self.assertEqual(
+            uploader._parse_hls_iv("0x00000000000000000000000000000005", 1),
+            b"\x00" * 15 + b"\x05",
+        )
+        self.assertEqual(uploader._parse_hls_iv("", 7), b"\x00" * 15 + b"\x07")
+
+        master_m3u8 = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            '#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example/key.bin",IV=0x00000000000000000000000000000001\n'
+            "#EXTINF:4.0,\n"
+            "https://cdn.example/seg1.ts\n"
+            "#EXT-X-ENDLIST\n"
+        ).encode("utf-8")
+
+        class _Resp:
+            def __init__(self, status_code: int, content: bytes) -> None:
+                self.status_code = status_code
+                self.content = content
+
+        class _FakeSession:
+            def __init__(self, **_kw) -> None:
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+            async def get(self, url: str, **_kw):
+                if url.endswith("master.m3u8"):
+                    return _Resp(200, master_m3u8)
+                if url.endswith("key.bin"):
+                    return _Resp(200, b"0123456789abcdef")
+                if url.endswith("seg1.ts"):
+                    return _Resp(200, b"ENCRYPTED_SEGMENT_DATA_16")
+                return _Resp(404, b"")
+
+        fake_curl_mod = types.ModuleType("curl_cffi")
+        fake_curl_req = types.ModuleType("curl_cffi.requests")
+        fake_curl_req.AsyncSession = _FakeSession  # type: ignore[attr-defined]
+        fake_curl_mod.requests = fake_curl_req  # type: ignore[attr-defined]
+
+        async def _fake_exec(*cmd, **_kw):
+            in_p = Path(cmd[cmd.index("-i") + 1])
+            out_p = Path(cmd[-1])
+            out_p.write_bytes(in_p.read_bytes())
+
+            class _Proc:
+                returncode = 0
+
+                async def communicate(self):
+                    return (b"", b"")
+
+            return _Proc()
+
+        with tempfile.TemporaryDirectory() as td:
+            out_ts = Path(td) / "out.mp4"
+            with (
+                patch.dict(sys.modules, {"curl_cffi": fake_curl_mod, "curl_cffi.requests": fake_curl_req}),
+                patch.object(uploader, "has_curl_cffi", return_value=True),
+                patch.object(uploader, "_fetch_text_resilient", AsyncMock(return_value=master_m3u8.decode("utf-8"))),
+                patch.object(uploader, "_decrypt_hls_aes128", return_value=b"DECRYPTED_TS_OK") as dec_mock,
+                patch.object(uploader.asyncio, "create_subprocess_exec", side_effect=_fake_exec),
+            ):
+                res_p = await uploader._curl_cffi_hls_download(
+                    "https://cdn.example/master.m3u8",
+                    out_ts,
+                    {"Referer": "https://player.example/"},
+                    asyncio.Event(),
+                )
+            self.assertEqual(res_p, out_ts)
+            self.assertEqual(out_ts.read_bytes(), b"DECRYPTED_TS_OK")
+            dec_mock.assert_called_once()
+
+    async def test_queue_manager_excludes_all_auto_attempted_urls_even_without_non_match(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = BotConfig(
+                api_id=1, api_hash="h", bot_token="1:t", owner_id=100,
+                work_dir=root / "w", bin_dir=root / "b", data_dir=root / "d",
+                workspace_dir=root / "ls", links_dir=root / "links",
+            )
+            for p in (cfg.work_dir, cfg.bin_dir, cfg.data_dir, cfg.workspace_dir, cfg.links_dir):
+                p.mkdir(parents=True)
+            qm = QueueManager(
+                SimpleNamespace(send_document=AsyncMock(), send_message=AsyncMock()),
+                cfg, _FakeDB(), uploader.DirectLinkStore(cfg),
+                SimpleNamespace(active=False, is_connected=False, is_premium=False),
+            )
+            post = CompucaliPost(
+                post_id=305,
+                title="Batman Test (2023)",
+                original_title="Batman Test",
+                slug="batman-test",
+                post_type="movies",
+                url="https://compucalitv.tv/peliculas/batman-test",
+                downloads=[
+                    CompucaliDownloadSource(
+                        url="https://www.mediafire.com/file/m1/bat1080.mkv/file",
+                        quality="1080p",
+                        resolution="1080p",
+                        provider="mediafire",
+                        height=1080,
+                    ),
+                    CompucaliDownloadSource(
+                        url="https://pixeldrain.com/u/bat720",
+                        quality="720p",
+                        resolution="720p",
+                        provider="pixeldrain",
+                        height=720,
+                    ),
+                ],
+                player_sources=[
+                    CompucaliPlayerSource(url="https://vimeos.net/e/1", lang="LAT", quality="HD", height=0),
+                ],
+            )
+
+            async def _fail_auto(*_a, **_kw):
+                exc = RuntimeError("No se pudo descargar 'Batman Test' desde CompucaliTV (MediaFire: HTTP 403 · Vimeos (Embed): HTTP 403).")
+                exc.attempted_urls = [
+                    "https://www.mediafire.com/file/m1/bat1080.mkv/file",
+                    "https://vimeos.net/e/1",
+                ]
+                raise exc
+
+            status_m = _FakeMsg("wait")
+            job = CompressionJob(
+                job_id="autoex", user_id=100, user_label="@o", chat_id=100,
+                status_message=status_m, filename="Batman.mp4",
+                options=CompressionOptions(), source_url=post.url,
+                download_max_height=1080, action_kind="leech",
+            )
+            with (
+                patch.object(queue_manager, "download_from_url", side_effect=_fail_auto),
+                patch.object(queue_manager, "fetch_compucalitv_post", AsyncMock(return_value=post)),
+            ):
+                await qm._execute_job(job)
+
+            self.assertIsNotNone(status_m.reply_markup)
+            btns = [b for r in status_m.reply_markup.inline_keyboard for b in r]
+            self.assertFalse(any("MediaFire" in b.text for b in btns))
+            self.assertFalse(any("Vimeos" in b.text for b in btns))
+            self.assertTrue(any("Pixeldrain" in b.text for b in btns))
+
+
+class TestPerformanceOptimizations(unittest.IsolatedAsyncioTestCase):
+    async def test_compucalitv_parallel_single_resolution_without_type_prefix(self) -> None:
+        compucalitv.clear_compucalitv_cache()
+        calls: list[tuple[str, dict]] = []
+
+        async def _fake_api(path: str, params=None, session=None):
+            calls.append((path, dict(params or {})))
+            if path == "/single" and (params or {}).get("post_type") == "tvshows":
+                return {
+                    "error": False,
+                    "data": {
+                        "_id": 909,
+                        "title": "Serie Sin Prefijo",
+                        "slug": "serie-sin-prefijo",
+                        "type": "tvshows",
+                    },
+                }
+            if path == "/episodes":
+                return {"error": False, "data": []}
+            if path == "/downloads":
+                return {"error": False, "data": []}
+            return {"error": True}
+
+        with patch.object(compucalitv, "_fetch_api_json", side_effect=_fake_api):
+            post = await compucalitv.fetch_compucalitv_post("https://compucalitv.tv/serie-sin-prefijo")
+        self.assertIsNotNone(post)
+        self.assertEqual(post.post_type, "tvshows")
+        single_types = [p.get("post_type") for path, p in calls if path == "/single"]
+        self.assertEqual(set(single_types), {"movies", "tvshows", "animes", "episodes"})
+
+    async def test_shared_aiohttp_session_guards_against_test_mocks_and_reuses_real_pool(self) -> None:
+        from core import host_extractors
+
+        with patch.object(host_extractors.aiohttp, "ClientSession", SimpleNamespace):
+            self.assertIsNone(await host_extractors._get_shared_aiohttp_session())
+
+        class _FakeRealSess:
+            __module__ = "aiohttp.client"
+
+            def __init__(self, **_kw) -> None:
+                self.closed = False
+
+            async def close(self) -> None:
+                self.closed = True
+
+        with patch.object(host_extractors.aiohttp, "ClientSession", _FakeRealSess):
+            s1 = await host_extractors._get_shared_aiohttp_session()
+            s2 = await host_extractors._get_shared_aiohttp_session()
+            self.assertIsNotNone(s1)
+            self.assertIs(s1, s2)
+            await host_extractors.close_shared_host_sessions()
+
+    async def test_ccv_embed_skips_impersonate_retry_on_unsupported_url(self) -> None:
+        post = CompucaliPost(
+            post_id=401,
+            title="Opt Test (2024)",
+            original_title="Opt Test",
+            slug="opt-test",
+            post_type="movies",
+            url="https://compucalitv.tv/peliculas/opt-test",
+            player_sources=[CompucaliPlayerSource(url="https://vimeos.net/embed-opt.html", lang="LAT", quality="HD")],
+        )
+        yt_calls: list[bool] = []
+
+        async def _fake_ytdlp(_yt, u, _dest, _ev, _mh, _hdrs, impersonate=False, **_kw):
+            yt_calls.append(bool(impersonate))
+            if "embed-opt" in u:
+                return 1, None, "ERROR: Unsupported URL: https://vimeos.net/embed-opt.html"
+            out = Path(_dest) / "ok.mp4"
+            out.write_bytes(b"mp4")
+            return 0, out, ""
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td)
+            bin_d = dest / "bin"
+            bin_d.mkdir()
+            with (
+                patch.object(uploader, "fetch_compucalitv_post", AsyncMock(return_value=post)),
+                patch.object(uploader, "ensure_ytdlp", return_value="yt-dlp"),
+                patch.object(uploader, "has_curl_cffi", return_value=True),
+                patch.object(uploader, "_run_ytdlp_download", side_effect=_fake_ytdlp),
+                patch.object(
+                    uploader,
+                    "sniff_web_media",
+                    AsyncMock(return_value=SimpleNamespace(media_urls=["https://cdn.example/v.m3u8"], headers={}, cookies=[])),
+                ),
+            ):
+                res = await uploader.download_from_url(post.url, dest, bin_d, cancel_event=asyncio.Event(), max_height=1080)
+            self.assertTrue(res.is_file())
+            self.assertEqual(yt_calls, [False, False])
+
+
 if __name__ == "__main__":
     unittest.main()

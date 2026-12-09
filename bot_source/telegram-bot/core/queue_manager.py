@@ -157,7 +157,7 @@ ActionKind = Literal[
 
 def _sanitize_summary_for_user(summary: str) -> str:
     """Limpia líneas técnicas largas o rutas internas antes de mostrar errores al usuario."""
-    return safe_code(summary, 320, fallback="Error desconocido.")
+    return safe_code(summary, 380, fallback="Error desconocido.")
 
 
 @dataclass(slots=True)
@@ -1310,6 +1310,8 @@ class QueueManager:
                         force=True,
                     )
 
+                    url_extra_stage = ""
+
                     async def _url_prog(done: int, total: int, spd: float) -> None:
                         pct = (done / total * 100.0) if total > 0 else 0.0
                         spd_bps, eta_s = url_tracker.update(done, total, reported_speed=spd)
@@ -1324,6 +1326,28 @@ class QueueManager:
                                 speed_text=spd_txt,
                                 eta_sec=eta_s,
                                 resolution=res_lbl,
+                                extra_line=f"**Estado:** `{safe_code(url_extra_stage, 48)}`" if url_extra_stage else "",
+                                job_id=job.job_id,
+                                owner_telemetry=self._owner_telemetry(job),
+                            ),
+                            reply_markup=build_job_cancel_keyboard(job.job_id),
+                        )
+
+                    async def _url_stage(stage_lbl: str) -> None:
+                        nonlocal url_extra_stage
+                        url_extra_stage = stage_lbl
+                        job.stage = stage_lbl
+                        await updater.update(
+                            format_progress_card(
+                                title="🌐 **Descargando URL...**",
+                                filename=job.filename,
+                                percent=0.0,
+                                done_bytes=0,
+                                total_bytes=job.expected_size,
+                                speed_text="Preparando...",
+                                eta_sec=0.0,
+                                resolution=res_lbl,
+                                extra_line=f"**Estado:** `{safe_code(stage_lbl, 48)}`",
                                 job_id=job.job_id,
                                 owner_telemetry=self._owner_telemetry(job),
                             ),
@@ -1362,6 +1386,8 @@ class QueueManager:
                             extra_dl_kwargs["excluded_source_urls"] = list(job.excluded_source_urls or [])
                         if accepts_var_kw or "strict_resolution" in dl_params:
                             extra_dl_kwargs["strict_resolution"] = bool(job.strict_resolution)
+                        if accepts_var_kw or "on_stage" in dl_params:
+                            extra_dl_kwargs["on_stage"] = _url_stage
                     except Exception:
                         if job.preferred_source_url:
                             extra_dl_kwargs["preferred_source_url"] = job.preferred_source_url
@@ -1976,29 +2002,30 @@ class QueueManager:
                     tried_urls: set[str] = {
                         str(u).strip() for u in (job.excluded_source_urls or []) if str(u).strip()
                     }
+                    exc_tried = [str(u).strip() for u in (getattr(exc, "attempted_urls", None) or []) if str(u).strip()]
+                    if exc_tried:
+                        tried_urls.update(exc_tried)
                     if job.preferred_source_url:
                         tried_urls.add(job.preferred_source_url.strip())
-                    else:
-                        # En modo Auto ya intentamos los servidores directos/embeds de la resolución exacta
+                    elif not exc_tried:
+                        # En modo Auto ya intentamos los servidores directos/embeds/magnets elegibles
                         auto_cands = list_compucalitv_server_candidates(
                             ccv_post,
                             max_height=job.download_max_height,
                             exclude_urls=tried_urls,
                         )
-                        if job.preferred_provider:
+                        if job.preferred_provider and job.preferred_provider.lower() != "auto":
                             for ac in auto_cands:
                                 if ac.provider == job.preferred_provider.lower() or (
                                     job.preferred_provider.lower() == "embed" and ac.kind == "embed"
                                 ):
                                     tried_urls.add(ac.url)
+                                    tried_urls.update(getattr(ac, "part_urls", ()) or ())
                         else:
-                            non_match = [
-                                ac for ac in auto_cands if not (ac.matches_height and ac.kind in {"host", "embed"})
-                            ]
-                            if non_match:
-                                for ac in auto_cands:
-                                    if ac.matches_height and ac.kind in {"host", "embed"}:
-                                        tried_urls.add(ac.url)
+                            for ac in auto_cands:
+                                if ac.matches_height and ac.kind in {"host", "embed", "magnet"}:
+                                    tried_urls.add(ac.url)
+                                    tried_urls.update(getattr(ac, "part_urls", ()) or ())
                     remaining = list_compucalitv_server_candidates(
                         ccv_post,
                         max_height=job.download_max_height,
@@ -2023,6 +2050,10 @@ class QueueManager:
                         )
                         retry_hint_line = (
                             f"\n├ **Respaldo:** `{len(remaining)} servidor(es) alternativo(s) disponible(s)`"
+                        )
+                    else:
+                        retry_hint_line = (
+                            "\n├ **Respaldo:** `Todos los servidores disponibles ya fueron probados`"
                         )
 
             srv_failed_line = (
