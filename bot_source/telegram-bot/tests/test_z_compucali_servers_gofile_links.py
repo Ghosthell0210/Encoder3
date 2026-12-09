@@ -790,6 +790,104 @@ class TestGoFileSingleStreamAndDirectLinks(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("detalle interno largo", summary)
         self.assertNotIn("/ranking", summary)
 
+    async def test_mediafire_403_triggers_browser_fallback_and_404_fails_fast(self) -> None:
+        from core import host_extractors
+
+        with patch.object(host_extractors, "_http_get_text", AsyncMock(return_value=(403, "Forbidden", {}, "https://www.mediafire.com/file/abc/x.mkv/file"))):
+            with self.assertRaises(host_extractors.BrowserDownloadRequiredError):
+                await host_extractors.resolve_host_link("https://www.mediafire.com/file/abc/x.mkv/file")
+
+        with patch.object(host_extractors, "_http_get_text", AsyncMock(return_value=(404, "Not Found", {}, "https://www.mediafire.com/file/abc/x.mkv/file"))):
+            with self.assertRaises(host_extractors.HostLinkError) as ctx_404:
+                await host_extractors.resolve_host_link("https://www.mediafire.com/file/abc/x.mkv/file")
+            self.assertNotIsInstance(ctx_404.exception, host_extractors.BrowserDownloadRequiredError)
+
+    async def test_hls_cdn_family_dedup_and_header_preservation_on_embed(self) -> None:
+        u_master = "https://s14.vimeos.net/hls2/pg/03/00009/yciunsz11zkc_,n,h,.urlset/master.m3u8?t=1"
+        u_var_n = "https://s14.vimeos.net/hls2/pg/03/00009/yciunsz11zkc_n/index-v1-a1.m3u8?t=1"
+        u_aud = "https://s14.vimeos.net/hls2/pg/03/00009/yciunsz11zkc_n/index-a1.m3u8?t=1"
+        self.assertTrue(uploader._is_audio_only_hls_url(u_aud))
+        self.assertFalse(uploader._is_audio_only_hls_url(u_var_n))
+        self.assertEqual(uploader._hls_cdn_family_key(u_master), "s14.vimeos.net|yciunsz11zkc")
+        self.assertEqual(uploader._hls_cdn_family_key(u_master), uploader._hls_cdn_family_key(u_var_n))
+
+        post = CompucaliPost(
+            post_id=88,
+            title="Batman Test (2023)",
+            original_title="Batman Test",
+            slug="batman-test",
+            post_type="movies",
+            url="https://compucalitv.tv/peliculas/batman-test",
+            player_sources=[CompucaliPlayerSource(url="https://vimeos.net/embed-xyz.html", lang="LAT", quality="HD")],
+        )
+        seen_hls_hdrs: list[dict[str, str]] = []
+        attempted_ff: list[str] = []
+
+        async def _fake_sniff(_u, **_kw):
+            return SimpleNamespace(
+                media_urls=[u_master, u_var_n, u_aud],
+                headers={"Referer": "https://player.vimeos.net/e/real_ref", "Origin": "https://player.vimeos.net"},
+                cookies=[],
+            )
+
+        async def _fake_ff(url, _out, hdrs, *_a, **_kw):
+            attempted_ff.append(url)
+            seen_hls_hdrs.append(dict(hdrs))
+            return None
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td)
+            bin_d = dest / "bin"
+            bin_d.mkdir()
+            with (
+                patch.object(uploader, "fetch_compucalitv_post", AsyncMock(return_value=post)),
+                patch.object(uploader, "sniff_web_media", side_effect=_fake_sniff),
+                patch.object(uploader, "ensure_ytdlp", return_value=None),
+                patch.object(uploader, "_resolve_hls_variant_for_height", side_effect=lambda u, *_a: u),
+                patch.object(uploader, "_ffmpeg_stream_copy_download", side_effect=_fake_ff),
+                patch.object(uploader, "_curl_cffi_hls_download", AsyncMock(return_value=None)),
+            ):
+                with self.assertRaises(RuntimeError):
+                    await uploader.download_from_url(post.url, dest, bin_d, cancel_event=asyncio.Event(), max_height=1080)
+        self.assertEqual(len(attempted_ff), 1)
+        self.assertEqual(seen_hls_hdrs[0].get("Referer"), "https://player.vimeos.net/e/real_ref")
+        self.assertEqual(seen_hls_hdrs[0].get("Origin"), "https://player.vimeos.net")
+
+    async def test_exhausted_compucalitv_error_does_not_repeat_three_times(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = BotConfig(
+                api_id=1, api_hash="h", bot_token="1:t", owner_id=100,
+                work_dir=root / "w", bin_dir=root / "b", data_dir=root / "d",
+                workspace_dir=root / "ls", links_dir=root / "links",
+            )
+            for p in (cfg.work_dir, cfg.bin_dir, cfg.data_dir, cfg.workspace_dir, cfg.links_dir):
+                p.mkdir(parents=True)
+            qm = QueueManager(
+                SimpleNamespace(send_document=AsyncMock(), send_message=AsyncMock()),
+                cfg, _FakeDB(), uploader.DirectLinkStore(cfg),
+                SimpleNamespace(active=False, is_connected=False, is_premium=False),
+            )
+            calls = 0
+
+            async def _fail_ccv(*_a, **_kw):
+                nonlocal calls
+                calls += 1
+                raise RuntimeError("No se pudo descargar 'Batman' desde CompucaliTV (MediaFire: MediaFire devolvió HTTP 403.).")
+
+            job = CompressionJob(
+                job_id="ccv403", user_id=100, user_label="@o", chat_id=100,
+                status_message=_FakeMsg("w"), filename="Batman.mp4",
+                options=CompressionOptions(), source_url="https://compucalitv.tv/peliculas/batman",
+                download_max_height=1080, action_kind="leech",
+            )
+            with (
+                patch.object(queue_manager, "download_from_url", side_effect=_fail_ccv),
+                patch.object(queue_manager, "fetch_compucalitv_post", AsyncMock(return_value=None)),
+            ):
+                await qm._execute_job(job)
+            self.assertEqual(calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

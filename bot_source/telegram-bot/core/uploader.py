@@ -2381,6 +2381,29 @@ async def _ffmpeg_stream_copy_download(
     return None
 
 
+def _is_audio_only_hls_url(url: str) -> bool:
+    low = (url or "").lower().split("?", 1)[0]
+    return bool(
+        re.search(r"/(?:index-a\d+|audio[-_]?\d*|sound)\.m3u8$", low)
+        or ("audio" in low and "-v" not in low and "video" not in low and ".m3u8" in low)
+    )
+
+
+def _hls_cdn_family_key(url: str) -> str:
+    parsed = urlparse(url or "")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return ""
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) < 2:
+        return ""
+    for seg in reversed(parts[:-1]):
+        clean_seg = re.split(r"[_,]", seg, maxsplit=1)[0]
+        if len(clean_seg) >= 8 and clean_seg.lower() not in {"urlset", "master", "playlist"}:
+            return f"{host}|{clean_seg.lower()}"
+    return ""
+
+
 async def _curl_cffi_hls_download(
     stream_url: str,
     out_path: Path,
@@ -2393,8 +2416,32 @@ async def _curl_cffi_hls_download(
         return None
     try:
         stream_url = _validate_external_url(stream_url)
-        playlist_txt = await _fetch_text_resilient(stream_url, headers)
+        eff_headers = dict(headers)
+        playlist_txt = await _fetch_text_resilient(stream_url, eff_headers)
+        if (not playlist_txt or "#EXTM3U" not in playlist_txt.upper()) and any(
+            k.lower() == "origin" for k in eff_headers
+        ):
+            no_origin = {k: v for k, v in eff_headers.items() if k.lower() != "origin"}
+            alt_txt = await _fetch_text_resilient(stream_url, no_origin)
+            if alt_txt and "#EXTM3U" in alt_txt.upper():
+                playlist_txt = alt_txt
+                eff_headers = no_origin
+        if (not playlist_txt or "#EXTM3U" not in playlist_txt.upper()) and eff_headers.get("Referer"):
+            ref_parsed = urlparse(eff_headers["Referer"])
+            if ref_parsed.scheme and ref_parsed.netloc:
+                min_hdrs = {
+                    "User-Agent": eff_headers.get("User-Agent") or (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    ),
+                    "Referer": f"{ref_parsed.scheme}://{ref_parsed.netloc}/",
+                }
+                alt_txt2 = await _fetch_text_resilient(stream_url, min_hdrs)
+                if alt_txt2 and "#EXTM3U" in alt_txt2.upper():
+                    playlist_txt = alt_txt2
+                    eff_headers = min_hdrs
         if not playlist_txt or "#EXTM3U" not in playlist_txt.upper():
+            logger.debug("Respaldo HLS curl_cffi sin playlist válida (%s)", stream_url.split("?", 1)[0][:70])
             return None
 
         media_url = stream_url
@@ -2404,7 +2451,7 @@ async def _curl_cffi_hls_download(
                 return None
             best_v = max(variants, key=lambda v: (v.height, v.bandwidth))
             media_url = _validate_external_url(best_v.url)
-            playlist_txt = await _fetch_text_resilient(media_url, headers)
+            playlist_txt = await _fetch_text_resilient(media_url, eff_headers)
             if not playlist_txt:
                 return None
 
@@ -2448,7 +2495,7 @@ async def _curl_cffi_hls_download(
                     if cancel_event.is_set():
                         raise JobCancelledError("Descarga cancelada por el usuario.")
                     for att in range(3):
-                        req_kw: dict[str, Any] = {"headers": headers, "allow_redirects": True}
+                        req_kw: dict[str, Any] = {"headers": eff_headers, "allow_redirects": True}
                         if active_proxy:
                             req_kw["proxy"] = active_proxy
                         resp = await sess.get(seg_u, **req_kw)
@@ -2942,18 +2989,27 @@ async def download_from_url(
                             local_err = err_e.splitlines()[-1][:100]
                 try:
                     inner = await sniff_web_media(embed_u, bin_dir=bin_dir, timeout_sec=26.0)
-                    inner_hdrs = {**emb_hdrs, **inner.headers, "Referer": embed_u}
-                    if emb_origin:
+                    inner_hdrs = {**emb_hdrs, **inner.headers}
+                    if not any(k.lower() == "referer" for k in inner.headers):
+                        inner_hdrs["Referer"] = embed_u
+                    if emb_origin and not any(k.lower() == "origin" for k in inner.headers):
                         inner_hdrs["Origin"] = emb_origin
                     inner_ck = write_netscape_cookies(inner.cookies, dest_dir / "cookies_ccv.txt")
                     sorted_inner = await _sort_candidates_by_resolution_and_size(
                         inner.media_urls, max_height=max_height, headers=inner_hdrs
                     )
+                    non_audio = [u for u in sorted_inner if not _is_audio_only_hls_url(u)]
+                    if non_audio:
+                        sorted_inner = non_audio
+                    failed_cdn_families: set[str] = set()
                     for m_u in sorted_inner[:4]:
                         m_u = _validate_external_url(m_u)
+                        fam = _hls_cdn_family_key(m_u)
+                        if fam and fam in failed_cdn_families:
+                            continue
                         if ytdlp_ccv:
                             for imp in (False, True) if has_curl_cffi() else (False,):
-                                rc_m, f_m, _ = await _run_ytdlp_download(
+                                rc_m, f_m, err_m = await _run_ytdlp_download(
                                     ytdlp_ccv,
                                     m_u,
                                     dest_dir,
@@ -2967,6 +3023,8 @@ async def download_from_url(
                                 )
                                 if rc_m == 0 and f_m is not None:
                                     return f_m
+                                if err_m and ("403" in err_m or "forbidden" in err_m.lower()) and not local_err:
+                                    local_err = "stream HLS rechazó acceso (HTTP 403)"
                         resolved_m = _validate_external_url(
                             await _resolve_hls_variant_for_height(m_u, inner_hdrs, max_height)
                         )
@@ -2989,6 +3047,8 @@ async def download_from_url(
                             )
                             if hls_m is not None:
                                 return hls_m
+                        if fam:
+                            failed_cdn_families.add(fam)
                     if not sorted_inner and not local_err:
                         local_err = "sin streams disponibles en embed"
                 except (JobCancelledError, ValueError):
@@ -3002,9 +3062,15 @@ async def download_from_url(
                 return None
 
             async def _extract_ccv_archive_video(arc_path: Path) -> Path | None:
+                with contextlib.suppress(OSError):
+                    head_b = arc_path.read_bytes()[:96].lstrip().lower()
+                    if head_b.startswith((b"<!doctype", b"<html", b"<head", b"<title", b"<?xml")):
+                        arc_path.unlink(missing_ok=True)
+                        raise HtmlInsteadOfFileError("el servidor devolvió una página HTML en lugar del archivo comprimido")
                 ext_dir = dest_dir / "arc_ext"
                 shutil.rmtree(ext_dir, ignore_errors=True)
                 ext_dir.mkdir(parents=True, exist_ok=True)
+                last_arc_err = ""
                 for pwd in (None, "www.compucalitv.com", "compucalitv.tv", "compucalitv.com", "compucalitv", "www.compucalitv"):
                     try:
                         await extract_archive(arc_path, ext_dir, bin_dir, password=pwd)
@@ -3017,10 +3083,15 @@ async def download_from_url(
                             arc_path.unlink(missing_ok=True)
                             shutil.rmtree(ext_dir, ignore_errors=True)
                             return target_vid
-                    except Exception:
+                        if all_files:
+                            last_arc_err = f"sin pistas de video entre {len(all_files)} archivo(s)"
+                    except Exception as exc:
+                        last_arc_err = str(exc)[:100]
                         shutil.rmtree(ext_dir, ignore_errors=True)
                         ext_dir.mkdir(parents=True, exist_ok=True)
                         continue
+                if last_arc_err:
+                    logger.warning("Extracción fallida para %s: %s", arc_path.name, last_arc_err)
                 shutil.rmtree(ext_dir, ignore_errors=True)
                 arc_path.unlink(missing_ok=True)
                 return None
@@ -3177,8 +3248,15 @@ async def download_from_url(
                     sorted_inner = await _sort_candidates_by_resolution_and_size(
                         inner.media_urls, max_height=max_height, headers=inner_hdrs
                     )
+                    non_audio = [u for u in sorted_inner if not _is_audio_only_hls_url(u)]
+                    if non_audio:
+                        sorted_inner = non_audio
+                    failed_cdn_families: set[str] = set()
                     for m_u in sorted_inner[:4]:
                         m_u = _validate_external_url(m_u)
+                        fam = _hls_cdn_family_key(m_u)
+                        if fam and fam in failed_cdn_families:
+                            continue
                         if ytdlp_ayt:
                             rc_m, f_m, err_m = await _run_ytdlp_download(
                                 ytdlp_ayt,
@@ -3216,6 +3294,8 @@ async def download_from_url(
                             )
                             if hls_m is not None:
                                 return hls_m
+                        if fam:
+                            failed_cdn_families.add(fam)
                 except (JobCancelledError, ValueError):
                     raise
                 except Exception as exc:

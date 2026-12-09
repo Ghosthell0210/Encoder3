@@ -189,11 +189,19 @@ async def _http_post_json(url: str, headers: dict[str, str] | None = None) -> di
 
 async def _extract_mediafire(url: str) -> ExtractedHostLink:
     status, html, _, final_url = await _http_get_text(url)
+    low = (html or "").lower()
+    if status in (403, 429, 503):
+        raise BrowserDownloadRequiredError(
+            f"MediaFire devolvió HTTP {status}; intentando descarga con Chromium."
+        )
     if status >= 400:
-        raise RuntimeError(f"MediaFire devolvió HTTP {status}.")
-    low = html.lower()
-    if "just a moment" in low and "cf-browser-verification" in low:
-        raise HostLinkError("MediaFire bloqueó la petición con desafío Cloudflare.")
+        raise HostLinkError(f"MediaFire devolvió HTTP {status}.")
+    if ("just a moment" in low and "cf-browser-verification" in low) or "enable javascript and cookies" in low:
+        raise BrowserDownloadRequiredError(
+            "MediaFire bloqueó la petición con desafío Cloudflare; intentando con Chromium."
+        )
+    if "file removed" in low or "something appears to be missing" in low or "invalid or deleted file" in low:
+        raise HostLinkError("MediaFire: el archivo fue eliminado o no existe (404).")
 
     direct = ""
     # 1) Botón principal de descarga (independiente del orden de atributos)

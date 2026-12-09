@@ -1393,6 +1393,9 @@ class QueueManager:
                             raise
                         except Exception as dl_exc:
                             err_cat, is_transient = classify_download_error(dl_exc)
+                            # Si CompucaliTV ya agotó múltiples hosts/embeds/magnet en esta corrida, no repetir todo 3 veces
+                            if "desde CompucaliTV (" in str(dl_exc) and not job.preferred_source_url:
+                                is_transient = False
                             if (not is_transient) or attempt_idx >= len(_DOWNLOAD_RETRY_DELAYS_SEC):
                                 raise
                             remaining_sec = retry_deadline - time.monotonic()

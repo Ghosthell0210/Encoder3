@@ -552,12 +552,30 @@ async def download_via_browser_click(
 
             await ctx.route("**/*", _block_heavy)
             page = await ctx.new_page()
+            dl_started = asyncio.Event()
+            page.on("download", lambda _dl: dl_started.set())
 
             async with page.expect_download(timeout=int(max(45.0, timeout_sec) * 1000)) as dl_info:
                 with contextlib.suppress(Exception):
                     await page.goto(page_url, wait_until="domcontentloaded", timeout=35_000)
 
-                # Esperar temporizadores JS (MegaUp ~5s, Transfer.it SPA carga dinámica) e intentar clicks seguros
+                # Si pasó por Cloudflare "Just a moment", darle margen para resolver antes de clickear
+                for _cf_wait in range(8):
+                    if cancel_event and cancel_event.is_set():
+                        raise GofileBrowserError("Descarga cancelada por el usuario.")
+                    if dl_started.is_set():
+                        break
+                    try:
+                        body_low = (await page.evaluate("() => (document.title + ' ' + (document.body?.innerText || '').slice(0, 600)).toLowerCase()") or "")
+                    except Exception:
+                        body_low = ""
+                    if "file removed" in body_low or "something appears to be missing" in body_low or "invalid or deleted file" in body_low:
+                        raise GofileBrowserError("El archivo fue eliminado o ya no está disponible en el servidor (404).")
+                    if "just a moment" not in body_low and "checking your browser" not in body_low:
+                        break
+                    await asyncio.sleep(1.5)
+
+                # Esperar temporizadores JS (MediaFire, MegaUp ~5s, Transfer.it SPA) e intentar clicks seguros
                 selectors = [
                     "a.btn-free",
                     "a#downloadButton",
@@ -572,13 +590,37 @@ async def download_via_browser_click(
                 for attempt in range(18):
                     if cancel_event and cancel_event.is_set():
                         raise GofileBrowserError("Descarga cancelada por el usuario.")
+                    if dl_started.is_set():
+                        break
+                    # En MediaFire, a veces downloadButton tiene href/data-scrambled-url bloqueado por overlay de anuncios
+                    with contextlib.suppress(Exception):
+                        mf_direct = await page.evaluate(
+                            """() => {
+                                const btn = document.querySelector('a#downloadButton, a.download_link');
+                                if (!btn) return '';
+                                const scr = btn.getAttribute('data-scrambled-url') || '';
+                                if (scr) { try { const dec = atob(scr); if (dec.startsWith('http')) return dec; } catch {} }
+                                const h = btn.getAttribute('href') || '';
+                                if (h.startsWith('http') && !h.includes('mediafire.com/file')) return h;
+                                return '';
+                            }"""
+                        )
+                        if mf_direct:
+                            with contextlib.suppress(Exception):
+                                await page.goto(str(mf_direct), wait_until="commit", timeout=20_000)
+                    if dl_started.is_set():
+                        break
                     for sel in selectors:
+                        if dl_started.is_set():
+                            break
                         loc = page.locator(sel).first
                         try:
                             if await loc.count() > 0 and await loc.is_visible():
                                 await loc.click(timeout=2000)
                         except Exception:
                             pass
+                    if dl_started.is_set():
+                        break
                     await asyncio.sleep(1.2 if attempt < 8 else 1.8)
 
             download = await dl_info.value
