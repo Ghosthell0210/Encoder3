@@ -27,7 +27,10 @@ from aiohttp import web
 from config import BotConfig, normalize_public_base_url
 try:
     from core.compucalitv import (
+        COMPUCALI_DEFAULT_ARCHIVE_PASSWORDS,
+        extract_archive_passwords_from_text,
         extract_multipart_part_info,
+        fetch_compucalitv_page_passwords,
         fetch_compucalitv_post,
         format_compucali_provider_label,
         group_compucalitv_host_sources,
@@ -37,6 +40,26 @@ try:
         sort_compucalitv_hosts_by_health,
     )
 except ImportError:
+    COMPUCALI_DEFAULT_ARCHIVE_PASSWORDS = (  # type: ignore
+        "www.compucalitv.com",
+        "compucalitv.com",
+        "compucalitv.tv",
+        "www.compucalitv.tv",
+        "compucalitv.pro",
+        "www.compucalitv.pro",
+        "compucalitv.org",
+        "www.compucalitv.org",
+        "www.compucalidescargas.com",
+        "compucalidescargas.com",
+        "www.compupaste.com",
+        "compupaste.com",
+        "compucalitv",
+        "www.compucalitv",
+    )
+    def extract_archive_passwords_from_text(raw_text: str) -> list[str]:  # type: ignore
+        return []
+    async def fetch_compucalitv_page_passwords(url: str) -> list[str]:  # type: ignore
+        return []
     def extract_multipart_part_info(url: str, filename: str = "") -> tuple[str, int, str] | None:  # type: ignore
         return None
     fetch_compucalitv_post = None  # type: ignore
@@ -81,6 +104,7 @@ from core.archive_tools import (
     is_archive_file,
     is_video_file,
     load_workspace_ttl,
+    probe_archive_status,
     resolve_workspace_path,
 )
 from core.error_classify import HostLinkError, classify_download_error
@@ -2810,6 +2834,7 @@ async def download_from_url(
     excluded_source_urls: set[str] | list[str] | None = None,
     strict_resolution: bool = True,
     on_stage: Callable[[str], Awaitable[None]] | None = None,
+    request_archive_password: Callable[[str, int, int, bool], Awaitable[str | None]] | None = None,
 ) -> Path:
     """Descarga archivo directo o vía yt-dlp con rescate automático curl-cffi + Playwright Chromium."""
     url = _validate_external_url(url)
@@ -3345,7 +3370,23 @@ async def download_from_url(
                     host_embed_errs.append(msg_e)
                 return None
 
-            async def _extract_ccv_archive_video(arc_path: Path, cleanup_dir: Path | None = None) -> Path | None:
+            folder_passwords: list[str] = []
+            page_passwords_fetched = False
+
+            def _add_folder_passwords_from_text(raw_txt: str) -> None:
+                seen_fp = {p.lower() for p in folder_passwords}
+                for cand in extract_archive_passwords_from_text(raw_txt):
+                    if cand.lower() not in seen_fp:
+                        seen_fp.add(cand.lower())
+                        folder_passwords.append(cand)
+                stripped_lines = [ln.strip() for ln in (raw_txt or "").splitlines() if ln.strip()]
+                if len(stripped_lines) == 1 and 2 <= len(stripped_lines[0]) <= 48 and " " not in stripped_lines[0]:
+                    tok = stripped_lines[0].strip("`\"'")
+                    if tok and not tok.startswith(("http://", "https://")) and tok.lower() not in seen_fp:
+                        seen_fp.add(tok.lower())
+                        folder_passwords.append(tok)
+
+            async def _extract_ccv_archive_video(arc_path: Path, cleanup_dir: Path | None = None) -> tuple[Path | None, str]:
                 await _emit_stage("Descomprimiendo archivo de video...")
                 with contextlib.suppress(OSError):
                     head_b = arc_path.read_bytes()[:96].lstrip().lower()
@@ -3357,35 +3398,193 @@ async def download_from_url(
                 ext_dir = dest_dir / "arc_ext"
                 shutil.rmtree(ext_dir, ignore_errors=True)
                 ext_dir.mkdir(parents=True, exist_ok=True)
+
+                def _cleanup_all() -> None:
+                    shutil.rmtree(ext_dir, ignore_errors=True)
+                    arc_path.unlink(missing_ok=True)
+                    if cleanup_dir is not None:
+                        shutil.rmtree(cleanup_dir, ignore_errors=True)
+
+                def _pick_extracted_video() -> tuple[Path | None, str]:
+                    all_files = [p for p in ext_dir.rglob("*") if p.is_file() and p.stat().st_size > 0]
+                    for txt_p in all_files:
+                        if txt_p.suffix.lower() in {".txt", ".nfo"} and txt_p.stat().st_size <= 65536:
+                            with contextlib.suppress(OSError):
+                                _add_folder_passwords_from_text(txt_p.read_text(encoding="utf-8", errors="replace"))
+                    videos = [p for p in all_files if is_video_file(p) or p.suffix.lower() in _VIDEO_OR_AUDIO_EXTS]
+                    if videos:
+                        best_vid = max(videos, key=lambda p: p.stat().st_size)
+                        target_vid = dest_dir / best_vid.name
+                        shutil.move(str(best_vid), str(target_vid))
+                        return target_vid, ""
+                    if all_files:
+                        return None, f"sin pistas de video entre {len(all_files)} archivo(s)"
+                    return None, "archivo comprimido sin video válido"
+
                 last_arc_err = ""
-                for pwd in (None, "www.compucalitv.com", "compucalitv.tv", "compucalitv.com", "compucalitv", "www.compucalitv"):
+                needs_pw = False
+
+                # Paso 1: Intentar sin contraseña (rápido si no está cifrado y compatible con mocks de tests)
+                try:
+                    await extract_archive(arc_path, ext_dir, bin_dir, password=None)
+                    vid_out, vid_err = _pick_extracted_video()
+                    if vid_out is not None:
+                        _cleanup_all()
+                        return vid_out, ""
+                    last_arc_err = vid_err
+                    _cleanup_all()
+                    return None, last_arc_err
+                except JobCancelledError:
+                    raise
+                except Exception as exc_no_pw:
+                    last_arc_err = str(exc_no_pw)[:140]
+                    shutil.rmtree(ext_dir, ignore_errors=True)
+                    ext_dir.mkdir(parents=True, exist_ok=True)
+
+                # Paso 2: Diagnosticar rápidamente si exige contraseña, está dañado o le falta una parte
+                probe_res = await probe_archive_status(arc_path, bin_dir, password=None)
+                if probe_res.status == "html":
+                    _cleanup_all()
+                    raise HtmlInsteadOfFileError(probe_res.detail)
+                if probe_res.status == "missing_volume":
+                    logger.warning("Extracción fallida para %s: %s", arc_path.name, probe_res.detail)
+                    _cleanup_all()
+                    return None, "falta parte compañera (.part2.rar / .r00)"
+                if probe_res.status == "corrupt":
+                    logger.warning("Extracción fallida para %s: %s", arc_path.name, probe_res.detail)
+                    _cleanup_all()
+                    return None, "archivo comprimido dañado o incompleto"
+
+                low_err0 = last_arc_err.lower()
+                if probe_res.status in {"needs_password", "wrong_password"} or any(
+                    tok in low_err0 for tok in ("contraseña", "password", "encrypted", "headers error")
+                ):
+                    needs_pw = True
+
+                if not needs_pw:
+                    if last_arc_err:
+                        logger.warning("Extracción fallida para %s: %s", arc_path.name, last_arc_err)
+                    _cleanup_all()
+                    return None, last_arc_err or "archivo comprimido sin video válido"
+
+                # Paso 3: Reunir contraseñas de ficha CompucaliTV, .txt de carpeta, página HTML y dominios habituales
+                nonlocal page_passwords_fetched
+                if not page_passwords_fetched and ccv_post.url and not getattr(ccv_post, "passwords", None):
+                    page_passwords_fetched = True
+                    await _emit_stage("Buscando contraseña en la ficha...")
+                    with contextlib.suppress(Exception):
+                        scraped_pw = await fetch_compucalitv_page_passwords(ccv_post.url)
+                        if scraped_pw:
+                            ccv_post.passwords = list(dict.fromkeys([*(ccv_post.passwords or []), *scraped_pw]))
+
+                cand_passwords: list[str] = []
+                seen_cands: set[str] = set()
+
+                def _push_pw(val: str) -> None:
+                    clean = (val or "").strip()
+                    if clean and clean not in seen_cands:
+                        seen_cands.add(clean)
+                        cand_passwords.append(clean)
+
+                for pw in getattr(ccv_post, "passwords", None) or []:
+                    _push_pw(pw)
+                for pw in folder_passwords:
+                    _push_pw(pw)
+                for pw in COMPUCALI_DEFAULT_ARCHIVE_PASSWORDS:
+                    _push_pw(pw)
+                post_host = (urlparse(ccv_post.url or "").hostname or "").strip().lower()
+                if post_host:
+                    _push_pw(post_host)
+                    if not post_host.startswith("www."):
+                        _push_pw(f"www.{post_host}")
+
+                for pwd in cand_passwords:
+                    if cancel_event.is_set():
+                        raise JobCancelledError("Descarga cancelada durante descompresión.")
                     try:
                         await extract_archive(arc_path, ext_dir, bin_dir, password=pwd)
-                        all_files = [p for p in ext_dir.rglob("*") if p.is_file() and p.stat().st_size > 0]
-                        videos = [p for p in all_files if is_video_file(p) or p.suffix.lower() in _VIDEO_OR_AUDIO_EXTS]
-                        if videos:
-                            best_vid = max(videos, key=lambda p: p.stat().st_size)
-                            target_vid = dest_dir / best_vid.name
-                            shutil.move(str(best_vid), str(target_vid))
-                            arc_path.unlink(missing_ok=True)
-                            shutil.rmtree(ext_dir, ignore_errors=True)
-                            if cleanup_dir is not None:
-                                shutil.rmtree(cleanup_dir, ignore_errors=True)
-                            return target_vid
-                        if all_files:
-                            last_arc_err = f"sin pistas de video entre {len(all_files)} archivo(s)"
-                    except Exception as exc:
-                        last_arc_err = str(exc)[:100]
+                        vid_out, vid_err = _pick_extracted_video()
+                        if vid_out is not None:
+                            _cleanup_all()
+                            return vid_out, ""
+                        last_arc_err = vid_err
+                        _cleanup_all()
+                        return None, last_arc_err
+                    except JobCancelledError:
+                        raise
+                    except Exception as exc_pw:
+                        last_arc_err = str(exc_pw)[:140]
                         shutil.rmtree(ext_dir, ignore_errors=True)
                         ext_dir.mkdir(parents=True, exist_ok=True)
                         continue
+
+                # Paso 4: Si la API no tenía la clave y aún no revisamos HTML directo, intentar una última búsqueda en la página
+                if not page_passwords_fetched and ccv_post.url:
+                    page_passwords_fetched = True
+                    await _emit_stage("Revisando página por si hay contraseña...")
+                    with contextlib.suppress(Exception):
+                        extra_scraped = await fetch_compucalitv_page_passwords(ccv_post.url)
+                        for pwd in extra_scraped:
+                            if pwd in seen_cands:
+                                continue
+                            seen_cands.add(pwd)
+                            try:
+                                await extract_archive(arc_path, ext_dir, bin_dir, password=pwd)
+                                vid_out, vid_err = _pick_extracted_video()
+                                if vid_out is not None:
+                                    _cleanup_all()
+                                    return vid_out, ""
+                            except JobCancelledError:
+                                raise
+                            except Exception as exc_pw2:
+                                last_arc_err = str(exc_pw2)[:140]
+                                shutil.rmtree(ext_dir, ignore_errors=True)
+                                ext_dir.mkdir(parents=True, exist_ok=True)
+
+                # Paso 5: Pedir contraseña en vivo al usuario por Telegram mientras el trabajo espera
+                user_skipped_or_timeout = False
+                if request_archive_password is not None and not cancel_event.is_set():
+                    max_user_tries = 3
+                    for attempt_idx in range(1, max_user_tries + 1):
+                        if cancel_event.is_set():
+                            raise JobCancelledError("Descarga cancelada mientras esperaba contraseña.")
+                        await _emit_stage(f"Esperando contraseña en Telegram ({attempt_idx}/{max_user_tries})...")
+                        user_pwd = await request_archive_password(
+                            arc_path.name,
+                            attempt_idx,
+                            max_user_tries,
+                            attempt_idx > 1,
+                        )
+                        if not user_pwd:
+                            user_skipped_or_timeout = True
+                            break
+                        if user_pwd in seen_cands:
+                            last_arc_err = "La contraseña ingresada ya había sido rechazada."
+                            continue
+                        seen_cands.add(user_pwd)
+                        await _emit_stage("Probando contraseña ingresada...")
+                        try:
+                            await extract_archive(arc_path, ext_dir, bin_dir, password=user_pwd)
+                            vid_out, vid_err = _pick_extracted_video()
+                            if vid_out is not None:
+                                _cleanup_all()
+                                return vid_out, ""
+                            last_arc_err = vid_err
+                            _cleanup_all()
+                            return None, last_arc_err
+                        except JobCancelledError:
+                            raise
+                        except Exception as exc_upw:
+                            last_arc_err = str(exc_upw)[:140]
+                            shutil.rmtree(ext_dir, ignore_errors=True)
+                            ext_dir.mkdir(parents=True, exist_ok=True)
+
                 if last_arc_err:
                     logger.warning("Extracción fallida para %s: %s", arc_path.name, last_arc_err)
-                shutil.rmtree(ext_dir, ignore_errors=True)
-                arc_path.unlink(missing_ok=True)
-                if cleanup_dir is not None:
-                    shutil.rmtree(cleanup_dir, ignore_errors=True)
-                return None
+                _cleanup_all()
+                if user_skipped_or_timeout:
+                    return None, "contraseña requerida (omitida o tiempo agotado)"
+                return None, "contraseña desconocida o incorrecta"
 
             async def _download_single_host_file(
                 single_u: str,
@@ -3414,6 +3613,21 @@ async def download_from_url(
                     parsed_m = parse_mega_url(safe_mega_u)
                     if parsed_m.kind == "folder" and not parsed_m.sub_id:
                         listing = await probe_mega(safe_mega_u, bin_dir)
+                        txt_nodes = [
+                            nd for nd in listing.nodes
+                            if str(getattr(nd, "name", "") or "").lower().endswith((".txt", ".nfo"))
+                            and 0 < int(getattr(nd, "size", 0) or 0) <= 65536
+                        ]
+                        if txt_nodes:
+                            with contextlib.suppress(Exception):
+                                async with MegaClient(bin_dir=bin_dir) as txt_cli:
+                                    for tnd in txt_nodes[:2]:
+                                        tmp_txt = dest_dir / f"pw_{secrets.token_hex(2)}.txt"
+                                        dl_txt = await txt_cli.download_node(tnd, tmp_txt, cancel_event, None)
+                                        _add_folder_passwords_from_text(
+                                            dl_txt.read_text(encoding="utf-8", errors="replace")
+                                        )
+                                        dl_txt.unlink(missing_ok=True)
                         if int(getattr(ccv_post, "episode_number", 0) or 0) <= 0:
                             mp_nodes = _find_folder_multipart_group(listing.nodes)
                             if len(mp_nodes) >= 2:
@@ -3438,9 +3652,9 @@ async def download_from_url(
                                                     await on_progress(db, tb, sb)
                                             dl_nd = await cli.download_node(nd, mp_dir / clean_n, cancel_event, _mp_prog)
                                             part_paths.append(dl_nd)
-                                    vid = await _extract_ccv_archive_video(part_paths[0], cleanup_dir=mp_dir)
+                                    vid, arc_err = await _extract_ccv_archive_video(part_paths[0], cleanup_dir=mp_dir)
                                     if vid is None:
-                                        raise RuntimeError("archivo comprimido multiparte sin video válido")
+                                        raise RuntimeError(arc_err or "archivo comprimido multiparte sin video válido")
                                     return vid
                                 except Exception:
                                     shutil.rmtree(mp_dir, ignore_errors=True)
@@ -3467,6 +3681,27 @@ async def download_from_url(
                     expanded = None
                     with contextlib.suppress(Exception):
                         expanded = await expand_host_folder(_validate_external_url(single_u), bin_dir)
+                    if expanded and expanded.items:
+                        txt_items = [
+                            it for it in expanded.items
+                            if str(getattr(it, "name", "") or "").lower().endswith((".txt", ".nfo"))
+                            and int(getattr(it, "size", 0) or 0) <= 65536
+                        ]
+                        for tit in txt_items[:2]:
+                            with contextlib.suppress(Exception):
+                                tmp_txt = dest_dir / f"pw_{secrets.token_hex(2)}.txt"
+                                dl_txt = await _download_host_with_recovery(
+                                    tit.url,
+                                    host_hint=identify_file_host(tit.url) or h_kind or "",
+                                    cur_headers=extra_headers,
+                                    cur_filename_hint=tmp_txt.name,
+                                    dest_override=dest_dir,
+                                    progress_cb=None,
+                                )
+                                _add_folder_passwords_from_text(
+                                    dl_txt.read_text(encoding="utf-8", errors="replace")
+                                )
+                                dl_txt.unlink(missing_ok=True)
                     if expanded and expanded.items and len(expanded.items) > 1:
                         if int(getattr(ccv_post, "episode_number", 0) or 0) <= 0:
                             mp_items = _find_folder_multipart_group(expanded.items)
@@ -3501,9 +3736,9 @@ async def download_from_url(
                                             progress_cb=_folder_mp_prog,
                                         )
                                         part_paths.append(p_dl)
-                                    vid = await _extract_ccv_archive_video(part_paths[0], cleanup_dir=mp_dir)
+                                    vid, arc_err = await _extract_ccv_archive_video(part_paths[0], cleanup_dir=mp_dir)
                                     if vid is None:
-                                        raise RuntimeError("carpeta multiparte sin video válido")
+                                        raise RuntimeError(arc_err or "carpeta multiparte sin video válido")
                                     return vid
                                 except Exception:
                                     shutil.rmtree(mp_dir, ignore_errors=True)
@@ -3555,9 +3790,9 @@ async def download_from_url(
                                     )
                                 part_files.append(part_p)
                             first_arc = next((p for p in part_files if is_archive_file(p)), part_files[0])
-                            extracted_vid = await _extract_ccv_archive_video(first_arc, cleanup_dir=parts_dir)
+                            extracted_vid, arc_err = await _extract_ccv_archive_video(first_arc, cleanup_dir=parts_dir)
                             if extracted_vid is None:
-                                msg_arc = f"{_src_label(host_u)} ({len(group_urls)} partes): archivo comprimido sin video válido"
+                                msg_arc = f"{_src_label(host_u)} ({len(group_urls)} partes): {arc_err or 'archivo comprimido sin video válido'}"
                                 ccv_errs.append(msg_arc)
                                 host_embed_errs.append(msg_arc)
                             return extracted_vid
@@ -3568,9 +3803,9 @@ async def download_from_url(
                     await _emit_stage(f"Probando servidor {_src_label(host_u)}...")
                     downloaded_p = await _download_single_host_file(host_u)
                     if downloaded_p is not None and is_archive_file(downloaded_p) and ccv_post.post_type in {"movies", "episodes"}:
-                        extracted_vid = await _extract_ccv_archive_video(downloaded_p)
+                        extracted_vid, arc_err = await _extract_ccv_archive_video(downloaded_p)
                         if extracted_vid is None:
-                            msg_arc = f"{_src_label(host_u)}: archivo comprimido sin video válido"
+                            msg_arc = f"{_src_label(host_u)}: {arc_err or 'archivo comprimido sin video válido'}"
                             ccv_errs.append(msg_arc)
                             host_embed_errs.append(msg_arc)
                         return extracted_vid

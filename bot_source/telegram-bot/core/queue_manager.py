@@ -69,6 +69,7 @@ from core.ui_helpers import (
     DIVIDER,
     ProgressUpdater,
     TransferProgressTracker,
+    build_archive_password_keyboard,
     build_job_cancel_keyboard,
     build_live_recording_keyboard,
     build_secondary_server_retry_keyboard,
@@ -399,6 +400,144 @@ class QueueManager:
         self._domain_last_job_end: dict[str, float] = {}
         self._batches: dict[str, BatchState] = {}
         self.pending_retry_jobs: dict[str, dict[str, Any]] = {}
+        self.pending_password_prompts: dict[int, dict[str, Any]] = {}
+        self._password_prompts_by_job: dict[str, dict[str, Any]] = {}
+
+    def has_pending_password_prompt(self, user_id: int) -> bool:
+        entry = self.pending_password_prompts.get(int(user_id))
+        if not entry:
+            return False
+        fut = entry.get("future")
+        return fut is not None and not fut.done()
+
+    def submit_password_input(self, user_id: int, password: str) -> bool:
+        entry = self.pending_password_prompts.pop(int(user_id), None)
+        if not entry:
+            return False
+        jid = str(entry.get("job_id") or "")
+        if jid:
+            self._password_prompts_by_job.pop(jid, None)
+        fut = entry.get("future")
+        if fut is not None and not fut.done():
+            fut.set_result(password)
+            return True
+        return False
+
+    def resolve_password_prompt_by_job(self, job_id: str, value: str | None = None) -> bool:
+        entry = self._password_prompts_by_job.pop(str(job_id), None)
+        if not entry:
+            return False
+        uid = int(entry.get("user_id") or 0)
+        cur = self.pending_password_prompts.get(uid)
+        if cur is entry:
+            self.pending_password_prompts.pop(uid, None)
+        fut = entry.get("future")
+        if fut is not None and not fut.done():
+            fut.set_result(value)
+            return True
+        return False
+
+    async def request_job_archive_password(
+        self,
+        job: CompressionJob,
+        archive_name: str,
+        *,
+        attempt: int = 1,
+        max_attempts: int = 3,
+        previous_wrong: bool = False,
+        timeout_sec: float = 180.0,
+    ) -> str | None:
+        if job.cancel_event.is_set():
+            raise JobCancelledError("Descarga cancelada por el usuario.")
+        loop = asyncio.get_running_loop()
+        # Cerrar cualquier solicitud anterior del mismo usuario
+        prev = self.pending_password_prompts.pop(int(job.user_id), None)
+        if prev:
+            self._password_prompts_by_job.pop(str(prev.get("job_id") or ""), None)
+            pfut = prev.get("future")
+            if pfut is not None and not pfut.done():
+                pfut.set_result(None)
+
+        fut: asyncio.Future[str | None] = loop.create_future()
+        header = (
+            f"🔐 **Contraseña incorrecta · Intento {attempt}/{max_attempts}**"
+            if previous_wrong
+            else "🔐 **Archivo comprimido protegido con contraseña**"
+        )
+        prompt_text = (
+            f"{header}\n"
+            f"{DIVIDER}\n"
+            f"📦 **Archivo:** `{safe_code(archive_name, 72)}`\n"
+            f"🎬 **Trabajo:** `{safe_code(job.filename, 64)}` (`{job.job_id}`)\n\n"
+            f"No se encontró ninguna contraseña automática válida.\n"
+            f"💬 **Responde en este chat con la contraseña** (esperando `{int(timeout_sec)}s`) "
+            f"o pulsa **Omitir / Probar otro servidor**."
+        )
+        prompt_msg = None
+        if self.client is not None and job.chat_id:
+            with contextlib.suppress(Exception):
+                prompt_msg = await safe_send_message(
+                    self.client,
+                    job.chat_id,
+                    prompt_text,
+                    reply_markup=build_archive_password_keyboard(job.job_id),
+                )
+
+        entry = {
+            "job_id": job.job_id,
+            "user_id": int(job.user_id),
+            "chat_id": int(job.chat_id),
+            "future": fut,
+            "prompt_msg": prompt_msg,
+        }
+        self.pending_password_prompts[int(job.user_id)] = entry
+        self._password_prompts_by_job[job.job_id] = entry
+        job.stage = "Esperando contraseña en Telegram"
+
+        cancel_wait_task = asyncio.create_task(job.cancel_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {fut, cancel_wait_task},
+                timeout=timeout_sec,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if job.cancel_event.is_set():
+                raise JobCancelledError("Descarga cancelada mientras esperaba contraseña.")
+            if fut in done:
+                res = fut.result()
+                return res.strip() if isinstance(res, str) and res.strip() else None
+            # Timeout alcanzado
+            if prompt_msg is not None:
+                with contextlib.suppress(Exception):
+                    await safe_edit_text(
+                        prompt_msg,
+                        f"⏱️ **Tiempo agotado esperando contraseña** para `{safe_code(archive_name, 64)}`.",
+                    )
+            return None
+        finally:
+            if not cancel_wait_task.done():
+                cancel_wait_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await cancel_wait_task
+            cur_u = self.pending_password_prompts.get(int(job.user_id))
+            if cur_u is entry:
+                self.pending_password_prompts.pop(int(job.user_id), None)
+            cur_j = self._password_prompts_by_job.get(job.job_id)
+            if cur_j is entry:
+                self._password_prompts_by_job.pop(job.job_id, None)
+            if prompt_msg is not None and fut.done():
+                val = fut.result() if not fut.cancelled() else None
+                with contextlib.suppress(Exception):
+                    if val:
+                        await safe_edit_text(
+                            prompt_msg,
+                            f"🔑 **Probando contraseña ingresada** en `{safe_code(archive_name, 64)}`...",
+                        )
+                    else:
+                        await safe_edit_text(
+                            prompt_msg,
+                            f"⏭️ **Contraseña omitida** para `{safe_code(archive_name, 64)}`.",
+                        )
 
     def register_batch(
         self,
@@ -648,6 +787,7 @@ class QueueManager:
         return len(self._pending) + len(self._active)
 
     def cancel_job(self, job_id: str) -> bool:
+        self.resolve_password_prompt_by_job(job_id, None)
         job = self._active.get(job_id) or self._pending.get(job_id)
         if job is not None:
             job.cancel_event.set()
@@ -672,12 +812,14 @@ class QueueManager:
         seen_ids: set[str] = set()
         count = 0
         for job in list(self._active.values()) + list(self._pending.values()):
+            self.resolve_password_prompt_by_job(job.job_id, None)
             job.cancel_event.set()
             seen_ids.add(job.job_id)
             count += 1
         for batch in list(self._batches.values()):
             for item in list(batch.items.values()):
                 if item.job.job_id not in seen_ids and not item.job.cancel_event.is_set():
+                    self.resolve_password_prompt_by_job(item.job.job_id, None)
                     item.job.cancel_event.set()
                     seen_ids.add(item.job.job_id)
                     count += 1
@@ -691,6 +833,7 @@ class QueueManager:
         count = 0
         for job in list(self._active.values()) + list(self._pending.values()):
             if job.user_id == user_id:
+                self.resolve_password_prompt_by_job(job.job_id, None)
                 job.cancel_event.set()
                 seen_ids.add(job.job_id)
                 count += 1
@@ -699,6 +842,7 @@ class QueueManager:
                 continue
             for item in list(batch.items.values()):
                 if item.job.job_id not in seen_ids and not item.job.cancel_event.is_set():
+                    self.resolve_password_prompt_by_job(item.job.job_id, None)
                     item.job.cancel_event.set()
                     seen_ids.add(item.job.job_id)
                     count += 1
@@ -1371,6 +1515,20 @@ class QueueManager:
                             job.stage = "Descargando desde URL"
                         url_domain_key = domain_key
 
+                    async def _req_arc_pw(
+                        arc_name: str,
+                        attempt: int = 1,
+                        max_attempts: int = 3,
+                        previous_wrong: bool = False,
+                    ) -> str | None:
+                        return await self.request_job_archive_password(
+                            job,
+                            arc_name,
+                            attempt=attempt,
+                            max_attempts=max_attempts,
+                            previous_wrong=previous_wrong,
+                        )
+
                     retry_deadline = time.monotonic() + _DOWNLOAD_RETRY_MAX_TOTAL_SEC
                     extra_dl_kwargs: dict[str, Any] = {}
                     try:
@@ -1388,6 +1546,8 @@ class QueueManager:
                             extra_dl_kwargs["strict_resolution"] = bool(job.strict_resolution)
                         if accepts_var_kw or "on_stage" in dl_params:
                             extra_dl_kwargs["on_stage"] = _url_stage
+                        if accepts_var_kw or "request_archive_password" in dl_params:
+                            extra_dl_kwargs["request_archive_password"] = _req_arc_pw
                     except Exception:
                         if job.preferred_source_url:
                             extra_dl_kwargs["preferred_source_url"] = job.preferred_source_url

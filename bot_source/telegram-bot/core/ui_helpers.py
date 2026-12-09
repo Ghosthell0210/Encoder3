@@ -311,6 +311,15 @@ def build_job_cancel_keyboard(job_id: str) -> InlineKeyboardMarkup:
     )
 
 
+def build_archive_password_keyboard(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("⏭️ Omitir / Probar otro servidor", callback_data=f"pw:skip:{job_id}")],
+            [InlineKeyboardButton("❌ Cancelar trabajo", callback_data=f"pw:cancel:{job_id}")],
+        ]
+    )
+
+
 def build_live_recording_keyboard(job_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [

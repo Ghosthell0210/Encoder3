@@ -359,18 +359,271 @@ def _dir_size_bytes(dest_dir: Path) -> int:
 
 def _is_password_error_text(text: str) -> bool:
     low = (text or "").lower()
+    if any(k in low for k in ("unexpected end of data", "unexpected end of archive", "can not open the file as archive")):
+        if "wrong password" not in low and "encrypted" not in low:
+            return False
     return any(
         k in low
         for k in (
             "wrong password",
+            "can not open encrypted",
             "encrypted",
             "password",
             "contraseña",
             "data error in encrypted",
-            "headers error",
             "crc failed in encrypted",
+            "headers error",
         )
     )
+
+
+def _is_missing_volume_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(
+        k in low
+        for k in (
+            "missing volume",
+            "cannot find volume",
+            "can not find volume",
+            "next volume",
+            "falta el volumen",
+            "falta la primera parte",
+        )
+    )
+
+
+def _is_corrupt_archive_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(
+        k in low
+        for k in (
+            "unexpected end of data",
+            "unexpected end of archive",
+            "can not open the file as archive",
+            "is not archive",
+            "bad zipfile",
+            "file is not a zip file",
+            "truncated",
+        )
+    )
+
+
+@dataclass(slots=True)
+class ArchiveProbeResult:
+    status: str  # ok | needs_password | wrong_password | missing_volume | corrupt | html | error
+    detail: str
+    is_encrypted: bool = False
+    format_name: str = "unknown"
+
+
+def _detect_archive_magic(archive_path: Path) -> tuple[str, bytes]:
+    with contextlib.suppress(OSError):
+        with archive_path.open("rb") as fh:
+            head = fh.read(64)
+        low_head = head.lstrip().lower()
+        if low_head.startswith((b"<!doctype", b"<html", b"<head", b"<title", b"<?xml")):
+            return ("html", head)
+        if head.startswith(b"Rar!\x1a\x07\x01\x00") or head.startswith(b"Rar!\x1a\x07\x00"):
+            return ("rar", head)
+        if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+            return ("zip", head)
+        if head.startswith(b"7z\xbc\xaf\x27\x1c"):
+            return ("7z", head)
+        if head.startswith(b"\x1f\x8b"):
+            return ("tar.gz", head)
+        if head.startswith(b"\xfd7zXZ\x00"):
+            return ("tar.xz", head)
+        if head.startswith(b"BZh"):
+            return ("tar.bz2", head)
+        return ("unknown", head)
+    return ("unknown", b"")
+
+
+async def probe_archive_status(
+    archive_path: Path,
+    bin_dir: Path,
+    password: str | None = None,
+    *,
+    timeout_sec: float = 45.0,
+) -> ArchiveProbeResult:
+    """Inspecciona rápidamente un archivo comprimido para distinguir contraseña, corrupción o volumen faltante."""
+    if not archive_path.is_file():
+        return ArchiveProbeResult("corrupt", "El archivo comprimido no existe en disco.")
+    try:
+        if archive_path.stat().st_size <= 0:
+            return ArchiveProbeResult("corrupt", "El archivo descargado está vacío (0 bytes).")
+    except OSError as exc:
+        return ArchiveProbeResult("error", f"No se pudo leer el archivo: {exc}")
+
+    fmt, _ = _detect_archive_magic(archive_path)
+    if fmt == "html":
+        return ArchiveProbeResult(
+            "html",
+            "El servidor devolvió una página HTML en lugar del archivo comprimido.",
+            format_name="html",
+        )
+
+    low_name = archive_path.name.lower()
+    if fmt == "unknown" and low_name.endswith((".rar", ".zip", ".7z")):
+        # No descartar .tar ni formatos poco comunes si no termina en rar/zip/7z
+        return ArchiveProbeResult(
+            "corrupt",
+            f"El archivo {archive_path.name} no tiene una cabecera válida o quedó incompleto.",
+            format_name=Path(low_name).suffix.lstrip("."),
+        )
+
+    try:
+        is_multipart, target_archive = _detect_multipart_archive(archive_path)
+    except Exception as exc:
+        msg = str(exc)
+        st = "missing_volume" if _is_missing_volume_text(msg) else "error"
+        return ArchiveProbeResult(st, msg, format_name=fmt)
+
+    low_target = target_archive.name.lower()
+    if not is_multipart and low_target.endswith(".zip"):
+        try:
+            def _probe_zip() -> ArchiveProbeResult:
+                with zipfile.ZipFile(target_archive, "r") as zf:
+                    infos = [i for i in zf.infolist() if not i.is_dir()]
+                    encrypted = any(bool(i.flag_bits & 0x1) for i in infos)
+                    if encrypted and not password:
+                        return ArchiveProbeResult(
+                            "needs_password",
+                            f"El archivo {target_archive.name} exige contraseña.",
+                            is_encrypted=True,
+                            format_name="zip",
+                        )
+                    pwd_b = password.encode("utf-8") if password else None
+                    for info in infos:
+                        if info.file_size <= 0 and not encrypted:
+                            continue
+                        try:
+                            with zf.open(info, "r", pwd=pwd_b) as src:
+                                src.read(4096)
+                            return ArchiveProbeResult("ok", "Archivo ZIP verificado.", is_encrypted=encrypted, format_name="zip")
+                        except NotImplementedError:
+                            return ArchiveProbeResult("needs_7zz", "ZIP AES", is_encrypted=encrypted, format_name="zip")
+                        except RuntimeError as zexc:
+                            if _is_password_error_text(str(zexc)):
+                                return ArchiveProbeResult(
+                                    "wrong_password" if password else "needs_password",
+                                    "Contraseña incorrecta para el archivo ZIP." if password else f"El archivo {target_archive.name} exige contraseña.",
+                                    is_encrypted=True,
+                                    format_name="zip",
+                                )
+                            return ArchiveProbeResult("corrupt", f"Archivo ZIP dañado: {zexc}", format_name="zip")
+                    return ArchiveProbeResult("ok", "Archivo ZIP verificado.", is_encrypted=encrypted, format_name="zip")
+
+            zip_res = await asyncio.to_thread(_probe_zip)
+            if zip_res.status != "needs_7zz":
+                return zip_res
+        except zipfile.BadZipFile:
+            return ArchiveProbeResult("corrupt", f"El archivo {target_archive.name} está dañado o incompleto.", format_name="zip")
+        except Exception as exc:
+            return ArchiveProbeResult("error", str(exc)[:180], format_name="zip")
+
+    if not is_multipart and any(low_target.endswith(ext) for ext in (".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2")):
+        return ArchiveProbeResult("ok", "Archivo TAR válido.", format_name="tar")
+
+    exe = await asyncio.to_thread(ensure_7zz, bin_dir)
+    if not exe:
+        return ArchiveProbeResult("error", "No hay herramienta 7zz o unrar disponible.", format_name=fmt)
+
+    exe_name = Path(exe).name.lower()
+    if exe_name != "unrar" and password is None:
+        list_cmd = [exe, "l", "-slt", "-y", "-p", str(target_archive)]
+        list_proc = await asyncio.create_subprocess_exec(
+            *list_cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            l_out_b, l_err_b = await asyncio.wait_for(list_proc.communicate(), timeout=min(timeout_sec, 20.0))
+            l_out = (l_out_b or b"").decode("utf-8", errors="replace")
+            l_err = (l_err_b or b"").decode("utf-8", errors="replace")
+            l_comb = l_err + "\n" + l_out
+            if list_proc.returncode == 0:
+                if "encrypted = +" in l_out.lower():
+                    return ArchiveProbeResult(
+                        "needs_password",
+                        f"El archivo {target_archive.name} exige contraseña.",
+                        is_encrypted=True,
+                        format_name=fmt,
+                    )
+                if "headers error" in l_comb.lower():
+                    return ArchiveProbeResult(
+                        "corrupt",
+                        f"La cabecera de {target_archive.name} está dañada o incompleta.",
+                        format_name=fmt,
+                    )
+                return ArchiveProbeResult("ok", "Archivo listo para descomprimir.", is_encrypted=False, format_name=fmt)
+            if _is_missing_volume_text(l_comb):
+                return ArchiveProbeResult("missing_volume", f"Falta parte siguiente para {target_archive.name}.", format_name=fmt)
+            if _is_corrupt_archive_text(l_comb):
+                return ArchiveProbeResult("corrupt", f"El archivo {target_archive.name} está dañado o incompleto.", format_name=fmt)
+            if _is_password_error_text(l_comb):
+                return ArchiveProbeResult(
+                    "needs_password",
+                    f"El archivo {target_archive.name} exige contraseña.",
+                    is_encrypted=True,
+                    format_name=fmt,
+                )
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                list_proc.kill()
+            with contextlib.suppress(Exception):
+                await list_proc.wait()
+
+    if exe_name == "unrar":
+        pwd_arg = f"-p{password}" if password else "-p-"
+        cmd = [exe, "t", "-y", pwd_arg, str(target_archive)]
+    else:
+        pwd_arg = f"-p{password}" if password else "-p"
+        cmd = [exe, "t", "-y", pwd_arg, str(target_archive)]
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+    except asyncio.TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        return ArchiveProbeResult(
+            "needs_password" if not password else "error",
+            f"Tiempo límite ({int(timeout_sec)}s) verificando {target_archive.name}.",
+            is_encrypted=not bool(password),
+            format_name=fmt,
+        )
+
+    combined = (err_b or b"").decode("utf-8", errors="replace") + "\n" + (out_b or b"").decode("utf-8", errors="replace")
+    if proc.returncode == 0:
+        return ArchiveProbeResult("ok", "Archivo verificado.", is_encrypted=bool(password), format_name=fmt)
+    if _is_missing_volume_text(combined):
+        return ArchiveProbeResult("missing_volume", f"Falta parte siguiente para {target_archive.name}.", format_name=fmt)
+    if _is_corrupt_archive_text(combined):
+        return ArchiveProbeResult("corrupt", f"El archivo {target_archive.name} está dañado o incompleto.", format_name=fmt)
+    if _is_password_error_text(combined):
+        if password:
+            return ArchiveProbeResult(
+                "wrong_password",
+                "La contraseña proporcionada es incorrecta.",
+                is_encrypted=True,
+                format_name=fmt,
+            )
+        return ArchiveProbeResult(
+            "needs_password",
+            f"El archivo {target_archive.name} exige contraseña.",
+            is_encrypted=True,
+            format_name=fmt,
+        )
+    detail = combined.strip()[:200] or f"código {proc.returncode}"
+    return ArchiveProbeResult("error", f"No se pudo verificar {target_archive.name}: {detail}", format_name=fmt)
 
 
 def _safe_extract_zip(
@@ -543,6 +796,10 @@ async def extract_archive(
 
     if proc.returncode != 0:
         combined = (err_b or b"").decode("utf-8", errors="replace") + "\n" + (out_b or b"").decode("utf-8", errors="replace")
+        if _is_missing_volume_text(combined):
+            raise RuntimeError(f"Falta una parte compañera para descomprimir {target_archive.name}.")
+        if _is_corrupt_archive_text(combined):
+            raise RuntimeError(f"El archivo {target_archive.name} está dañado o incompleto.")
         if _is_password_error_text(combined):
             if password:
                 raise RuntimeError("La contraseña proporcionada es incorrecta o el archivo está dañado.")

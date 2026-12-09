@@ -114,6 +114,91 @@ class CompucaliPost:
     player_sources: list[CompucaliPlayerSource] = field(default_factory=list)
     downloads: list[CompucaliDownloadSource] = field(default_factory=list)
     episodes: list[CompucaliEpisodeInfo] = field(default_factory=list)
+    passwords: list[str] = field(default_factory=list)
+
+
+COMPUCALI_DEFAULT_ARCHIVE_PASSWORDS: tuple[str, ...] = (
+    "www.compucalitv.com",
+    "compucalitv.com",
+    "compucalitv.tv",
+    "www.compucalitv.tv",
+    "compucalitv.pro",
+    "www.compucalitv.pro",
+    "compucalitv.org",
+    "www.compucalitv.org",
+    "www.compucalidescargas.com",
+    "compucalidescargas.com",
+    "www.compupaste.com",
+    "compupaste.com",
+    "compucalitv",
+    "www.compucalitv",
+)
+
+_PASSWORD_LABEL_RE = re.compile(
+    r"(?:contrase(?:ñ|n)a|password|rar\s*pass(?:word)?|zip\s*pass(?:word)?|"
+    r"clave(?:\s+de\s+extracc[ióo]n|\s+rar)?|descomprimir(?:\s+con)?|pass(?:word)?|pwd)"
+    r"\s*(?:[:=\-]|es\b|->|»)\s*([^\r\n<>{}\[\]\"']{2,64})",
+    re.IGNORECASE,
+)
+_PASSWORD_HTML_STOPWORDS = frozenset({
+    "null", "none", "n/a", "na", "no", "sin", "no tiene", "sin contraseña",
+    "sin contrasena", "no password", "ninguna", "gratis", "http", "https",
+    "href", "class", "style", "span", "div", "true", "false", "password",
+    "contraseña", "contrasena", "clave", "pass", "archivo", "descargar",
+})
+
+
+def extract_archive_passwords_from_text(raw_text: str) -> list[str]:
+    """Extrae posibles contraseñas de .rar/.zip desde texto o HTML de fichas y .txt."""
+    text = str(raw_text or "")
+    if not text.strip():
+        return []
+    # Preservar saltos de línea al limpiar HTML para no fusionar etiquetas vecinas
+    cleaned = re.sub(r"<(?:br|/?p|/?div|/?li|/?tr|/?h[1-6])[^>]*>", "\n", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    cleaned = html.unescape(cleaned)
+
+    found: list[str] = []
+    seen_lower: set[str] = set()
+
+    def _add(cand: str) -> None:
+        val = (cand or "").strip().strip("`\"'.,;()[]<>")
+        if not val or len(val) < 2 or len(val) > 64:
+            return
+        if val.startswith(("http://", "https://", "//", "/")):
+            return
+        low = val.lower()
+        if low in _PASSWORD_HTML_STOPWORDS or any(low.startswith(sw + " ") for sw in ("sin ", "no ")):
+            return
+        if low not in seen_lower:
+            seen_lower.add(low)
+            found.append(val)
+
+    for m in _PASSWORD_LABEL_RE.finditer(cleaned):
+        segment = (m.group(1) or "").strip()
+        if not segment:
+            continue
+        # Cortar comentarios posteriores típicos ("www.compucalitv.com (usar WinRAR 5)")
+        segment = re.split(r"\s+(?:\(|-|o\s+si|usar\s+|con\s+winrar|si\s+pide)\b", segment, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+        if not segment:
+            continue
+        first_tok = segment.split()[0] if " " in segment else segment
+        if len(segment) <= 36 and " " not in segment:
+            _add(segment)
+        else:
+            _add(first_tok)
+            if 2 <= len(segment) <= 32 and not any(ch in segment for ch in ("\t", "|")):
+                _add(segment)
+
+    # Detectar dominios o marcas explícitas de CompucaliTV / pastes citados en texto plano
+    for m_dom in re.finditer(
+        r"\b((?:www\.)?(?:compucalitv|compucalidescargas|compupaste)\.(?:com|tv|pro|org|net|cc))\b",
+        cleaned,
+        re.IGNORECASE,
+    ):
+        _add(m_dom.group(1))
+
+    return found
 
 
 _COMPUCALI_GENRES_MAP = {
@@ -518,6 +603,7 @@ async def _fetch_post_from_html(url: str) -> CompucaliPost | None:
     if not player_sources and not downloads:
         return None
     m_yr = re.search(r"((?:19|20)\d{2})", title)
+    html_passwords = extract_archive_passwords_from_text(html_txt)
     return CompucaliPost(
         post_id=0,
         title=title,
@@ -531,6 +617,7 @@ async def _fetch_post_from_html(url: str) -> CompucaliPost | None:
         servers=sorted({d.provider for d in downloads if d.provider}),
         player_sources=player_sources,
         downloads=downloads,
+        passwords=html_passwords,
     )
 
 
@@ -902,6 +989,44 @@ async def fetch_compucalitv_post(url: str, *, force_refresh: bool = False) -> Co
     serie_type = str(serie_data.get("type") or ("animes" if resolved_type == "animes" else "tvshows")).strip() if serie_data else ""
     serie_url = build_compucalitv_url(serie_type, serie_slug) if serie_slug else ""
 
+    post_passwords: list[str] = []
+    seen_pw: set[str] = set()
+
+    def _collect_pw(raw_val: Any, *, literal_first: bool = False) -> None:
+        if not raw_val:
+            return
+        if isinstance(raw_val, list):
+            for entry in raw_val:
+                _collect_pw(entry, literal_first=literal_first)
+            return
+        s = str(raw_val).strip()
+        if not s:
+            return
+        if literal_first and 2 <= len(s) <= 64 and "\n" not in s and " " not in s:
+            low = s.lower()
+            if low not in seen_pw and low not in _PASSWORD_HTML_STOPWORDS:
+                seen_pw.add(low)
+                post_passwords.append(s)
+        for cand in extract_archive_passwords_from_text(s):
+            low = cand.lower()
+            if low not in seen_pw:
+                seen_pw.add(low)
+                post_passwords.append(cand)
+
+    for pw_key in ("password", "pass", "clave", "rar_password", "archive_password"):
+        _collect_pw(single_data.get(pw_key), literal_first=True)
+        _collect_pw(serie_data.get(pw_key), literal_first=True)
+    for txt_key in ("overview", "description", "content", "note", "notes", "info", "links_note"):
+        _collect_pw(single_data.get(txt_key))
+        _collect_pw(serie_data.get(txt_key))
+    if isinstance(dl_resp, dict) and isinstance(dl_resp.get("data"), list):
+        for dl_item in dl_resp["data"]:
+            if isinstance(dl_item, dict):
+                for pw_key in ("password", "pass", "clave"):
+                    _collect_pw(dl_item.get(pw_key), literal_first=True)
+                for txt_key in ("note", "notes", "info", "description", "quality"):
+                    _collect_pw(dl_item.get(txt_key))
+
     post = CompucaliPost(
         post_id=post_id,
         title=title,
@@ -926,10 +1051,57 @@ async def fetch_compucalitv_post(url: str, *, force_refresh: bool = False) -> Co
         player_sources=player_sources,
         downloads=downloads,
         episodes=episodes,
+        passwords=post_passwords,
     )
     _prune_cache(_POST_CACHE, _POST_TTL_SEC)
     _POST_CACHE[cache_key] = (time.monotonic(), post)
     return post
+
+
+async def fetch_compucalitv_page_passwords(url: str) -> list[str]:
+    """Consulta la ficha HTML de CompucaliTV para extraer posibles contraseñas publicadas en la página."""
+    if not is_compucalitv_url(url):
+        return []
+    safe_url = _validate_external_url(url)
+    hdrs = {"User-Agent": _UA, "Referer": f"{COMPUCALI_BASE}/", "Accept-Language": "es-ES,es;q=0.9"}
+    cookies_dict = net_guard.get_cookies_for_url(safe_url)
+    active_proxy = net_guard.get_active_proxy(safe_url)
+    html_txt = ""
+    if has_curl_cffi():
+        try:
+            from curl_cffi.requests import AsyncSession
+
+            async with AsyncSession(impersonate="chrome", timeout=15) as sess:
+                kw: dict[str, Any] = {"headers": hdrs, "allow_redirects": True}
+                if active_proxy:
+                    kw["proxy"] = active_proxy
+                if cookies_dict:
+                    kw["cookies"] = cookies_dict
+                resp = await sess.get(safe_url, **kw)
+                if int(resp.status_code) < 400:
+                    html_txt = resp.text or ""
+        except Exception:
+            html_txt = ""
+    if not html_txt:
+        aio_proxy = (
+            active_proxy
+            if active_proxy and urlparse(active_proxy).scheme.lower() in {"http", "https"}
+            else None
+        )
+        try:
+            timeout = aiohttp.ClientTimeout(total=15)
+            async with aiohttp.ClientSession(timeout=timeout, headers=hdrs, cookies=cookies_dict or None) as sess:
+                kw2: dict[str, Any] = {"allow_redirects": True}
+                if aio_proxy:
+                    kw2["proxy"] = aio_proxy
+                async with sess.get(safe_url, **kw2) as resp:
+                    if int(resp.status) < 400:
+                        html_txt = await resp.text(errors="replace")
+        except Exception:
+            return []
+    if not html_txt or "just a moment" in html_txt[:600].lower():
+        return []
+    return extract_archive_passwords_from_text(html_txt)
 
 
 async def probe_compucalitv_series_stats(

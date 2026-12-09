@@ -2240,6 +2240,16 @@ def register_user_handlers(
         assert message.from_user is not None
         text = (message.text or "").strip()
 
+        if (
+            text
+            and callable(getattr(queue_mgr, "has_pending_password_prompt", None))
+            and queue_mgr.has_pending_password_prompt(message.from_user.id)
+            and not (getattr(user_session, "login_in_progress", False) and message.from_user.id == config.owner_id)
+        ):
+            pwd_cand = text.splitlines()[0].strip()
+            if pwd_cand and queue_mgr.submit_password_input(message.from_user.id, pwd_cand):
+                return
+
         m_mag = MAGNET_IN_TEXT_RE.search(text)
         if m_mag and is_magnet_link(m_mag.group(0)):
             awaiting_search_users.discard(message.from_user.id)
@@ -4110,6 +4120,22 @@ def register_user_handlers(
         elif act == "stop_dvr":
             ok = queue_mgr.stop_dvr_job(job_id)
             await query.answer("Deteniendo grabación DVR y procesando..." if ok else "DVR no activo.")
+
+    @app.on_callback_query(filters.regex(r"^pw:"))
+    async def cb_archive_password(_client: Client, query: CallbackQuery) -> None:
+        if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
+            return
+        parts = (query.data or "").split(":", 2)
+        if len(parts) != 3:
+            return
+        _, act, job_id = parts
+        if act == "skip":
+            ok = queue_mgr.resolve_password_prompt_by_job(job_id, None)
+            await query.answer("Omitiendo archivo comprimido..." if ok else "La espera ya terminó.")
+        elif act == "cancel":
+            queue_mgr.cancel_job(job_id)
+            await query.answer("Cancelando trabajo...")
 
     async def _handle_catalog_callback(query: CallbackQuery) -> None:
         parts = (query.data or "").split(":")
