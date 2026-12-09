@@ -118,6 +118,8 @@ class CompucaliPost:
 
 
 COMPUCALI_DEFAULT_ARCHIVE_PASSWORDS: tuple[str, ...] = (
+    "hackstore.ac",
+    "www.hackstore.ac",
     "www.compucalitv.com",
     "compucalitv.com",
     "compucalitv.tv",
