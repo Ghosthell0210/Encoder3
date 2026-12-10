@@ -39,6 +39,24 @@ def safe_code(value: object, max_len: int = 80, fallback: str = "N/D") -> str:
     return collapsed[:max(1, max_len)]
 
 
+def safe_code_words(value: object, max_len: int = 80, fallback: str = "N/D") -> str:
+    """Sanitiza texto y corta sin romper a mitad de palabra si excede max_len."""
+    raw = str(value if value is not None else "")
+    raw = raw.encode("utf-8", "ignore").decode("utf-8", "ignore")
+    cleaned = "".join(ch if (ch >= " " and ch != "`") else ("'" if ch == "`" else " ") for ch in raw)
+    collapsed = " ".join(cleaned.split()).strip()
+    if not collapsed:
+        return fallback
+    if len(collapsed) <= max_len:
+        return collapsed
+    cut_idx = max_len - 3
+    space_idx = collapsed.rfind(" ", 0, cut_idx)
+    if space_idx > max_len // 3:
+        return collapsed[:space_idx].strip() + "..."
+    return collapsed[:cut_idx].strip() + "..."
+
+
+
 def strip_markdown(text: str) -> str:
     """Convierte un mensaje Markdown simple en texto plano seguro ante errores de entidad."""
     return (

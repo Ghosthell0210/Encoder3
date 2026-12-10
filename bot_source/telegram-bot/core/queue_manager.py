@@ -79,6 +79,7 @@ from core.ui_helpers import (
     human_duration,
     human_size,
     safe_code,
+    safe_code_words,
     safe_edit_text,
     safe_send_message,
     strip_markdown,
@@ -290,13 +291,16 @@ def _build_delivery_caption(
     if title_raw:
         ep_tag = f" · S{season or 1:02d}E{episode:02d}" if episode > 0 else ""
         yr_tag = f" ({year})" if (year and year not in title_raw) else ""
-        header = f"🎬 **{safe_code(title_raw, 56)}{yr_tag}{ep_tag}**"
+        header = f"🎬 **{safe_code_words(title_raw, 80)}{yr_tag}{ep_tag}**"
     else:
-        header = f"✅ **{safe_code(job.filename, 64)}**"
+        header = f"✅ **{safe_code_words(job.filename, 85)}**"
 
     lines: list[str] = [header]
     if title_raw and job.filename:
-        lines.append(f"• **Archivo:** `{safe_code(job.filename, 58)}`")
+        fname_stem = Path(job.filename).stem.lower().replace("-", " ").replace("_", " ")
+        t_clean = title_raw.lower().replace("-", " ").replace("_", " ")
+        if fname_stem not in t_clean and t_clean not in fname_stem:
+            lines.append(f"• **Archivo:** `{safe_code_words(job.filename, 85)}`")
 
     extra_tags: list[str] = []
     if audio_lbl:
@@ -306,11 +310,11 @@ def _build_delivery_caption(
     if extra_tags:
         lines.append(f"• **Ficha:** `{' · '.join(extra_tags)}`")
 
-    lines.append(f"• **Acción:** `{safe_code(action_label, 80)}`")
+    lines.append(f"• **Acción:** `{safe_code_words(action_label, 80)}`")
     if is_doc:
         lines.append("• **Tipo:** `Documento / Archivo`")
     else:
-        lines.append(f"• **Resolución:** `{safe_code(res_lbl, 28)}`")
+        lines.append(f"• **Resolución:** `{safe_code_words(res_lbl, 28)}`")
 
     lines.append(
         f"• **Peso:** `{human_size(in_size)}` → `{human_size(out_size)}` (`-{saved_pct:.1f}%`)"
@@ -319,9 +323,9 @@ def _build_delivery_caption(
 
     if overview:
         cand_cap = "\n".join(lines)
-        rem = 980 - len(cand_cap)
+        rem = 1010 - len(cand_cap)
         if rem > 48:
-            lines.append(f"• **Sinopsis:** {safe_code(overview, min(220, rem - 16))}")
+            lines.append(f"• **Sinopsis:** {safe_code_words(overview, min(420, rem - 16))}")
 
     return "\n".join(lines)[:1020]
 
@@ -1023,13 +1027,37 @@ class QueueManager:
                 "Entregando el resultado aquí directamente:",
             )
 
+        poster_card_path = getattr(job, "_poster_card_path", None)
+        if poster_card_path is None and job.poster_url and files_to_send:
+            with contextlib.suppress(Exception):
+                poster_card_path = await _download_poster_thumb(job.poster_url, files_to_send[0].parent / "poster_card.jpg")
+                job._poster_card_path = poster_card_path
         for idx, part_path in enumerate(files_to_send, start=1):
             if job.cancel_event.is_set():
                 raise JobCancelledError("Entrega cancelada por el usuario.")
 
             part_num = part_index_override if (part_index_override is not None and len(files_to_send) == 1) else idx
             part_size = part_path.stat().st_size
-            part_caption = caption if total_parts_cnt <= 1 else f"{caption}\n📦 **Parte:** `{part_num}/{total_parts_cnt}`"
+
+            if idx == 1 and poster_card_path is not None and poster_card_path.is_file():
+                send_client_photo = (
+                    self.user_session.client
+                    if (self.user_session.is_connected and self.user_session.client)
+                    else self.client
+                )
+                with contextlib.suppress(Exception):
+                    await send_client_photo.send_photo(
+                        chat_id=dest_chat_id,
+                        photo=str(poster_card_path),
+                        caption=caption[:1020],
+                    )
+
+            if idx == 1 and poster_card_path is not None and poster_card_path.is_file():
+                part_caption = f"📦 **Archivo:** `{safe_code_words(part_path.name, 70)}`"
+                if total_parts_cnt > 1:
+                    part_caption += f"\n📦 **Parte:** `{part_num}/{total_parts_cnt}`"
+            else:
+                part_caption = caption if total_parts_cnt <= 1 else f"{caption}\n📦 **Parte:** `{part_num}/{total_parts_cnt}`"
 
             if part_size <= max_tg_bytes:
                 send_client = (
@@ -1749,6 +1777,7 @@ class QueueManager:
                             input_path, job_dir / "auto_thumb.jpg", info.duration
                         )
 
+
                     action_label = f"Comprimido por Partes Verificadas ({job.options.summary_tag()})"
                     seg_out_total = 0
 
@@ -1937,6 +1966,7 @@ class QueueManager:
                         output_path, job_dir / "auto_thumb.jpg", info.duration
                     )
 
+
                 # 5) DIVISIÓN SI EXCEDE LÍMITE Y NO SE USA SUBIDA EXTERNA
                 files_to_send = [output_path]
                 user_wants_parts = getattr(job.options, "split_parts_mb", 0) != 0
@@ -2010,6 +2040,7 @@ class QueueManager:
                     await self._send_text_safe(dest_chat_id, saved_msg, reply_markup=saved_kb)
                     if dest_chat_id != job.chat_id:
                         await self._send_text_safe(job.chat_id, saved_msg, reply_markup=saved_kb)
+                    return
                 elif active_batch is not None:
                     defer_cleanup = True
                     metrics = await monitor.stop()

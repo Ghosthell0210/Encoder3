@@ -223,7 +223,7 @@ class TestQueueRetriesAndDomainPause(unittest.TestCase):
                     mock.patch.object(queue_manager, "_wait_cancelable", side_effect=_fake_wait),
                     mock.patch.object(queue_manager, "probe_media", return_value=fake_info),
                     mock.patch.object(queue_manager, "generate_thumbnail_frame", return_value=None),
-                    mock.patch.object(mgr, "_deliver_raw_stream_parts", return_value=False) as deliv_mock,
+                    mock.patch.object(mgr, "_deliver_raw_stream_parts", mock.AsyncMock(return_value=False)) as deliv_mock,
                     self.assertLogs("hydrocompress.queue", level="WARNING") as log_cm,
                 ):
                     await mgr._execute_job(job)
