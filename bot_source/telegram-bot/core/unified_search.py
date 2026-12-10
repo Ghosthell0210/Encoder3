@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import logging
 import unicodedata
 
+from core.animeflv import AnimeFLVSearchResult, search_animeflv
 from core.animeyt import AnimeYTSearchResult, search_animeyt
 from core.compucalitv import CompucaliSearchResult, search_compucalitv
 from core.donghua_search import DonghuaSearchResult, search_donghuas
@@ -18,6 +19,7 @@ DONGHUA_SITES: frozenset[str] = frozenset({"seriesdonghua", "donghualife", "xian
 _SITE_BADGES: dict[str, str] = {
     "compucalitv": "🎬",
     "animeyt": "🌸",
+    "animeflv": "🍥",
     "seriesdonghua": "🐉",
     "donghualife": "🐲",
     "xiansear": "⚔️",
@@ -26,6 +28,7 @@ _SITE_BADGES: dict[str, str] = {
 _SITE_LABELS: dict[str, str] = {
     "compucalitv": "CompucaliTV",
     "animeyt": "AnimeYT",
+    "animeflv": "AnimeFLV",
     "seriesdonghua": "SeriesDonghua",
     "donghualife": "DonghuaLife",
     "xiansear": "Xiansear",
@@ -40,7 +43,7 @@ _SITE_ID_PREFIX: dict[str, str] = {
 
 @dataclass(slots=True)
 class UnifiedSearchItem:
-    source_site: str  # "compucalitv" | "animeyt" | "seriesdonghua" | "donghualife" | "xiansear"
+    source_site: str  # "compucalitv" | "animeyt" | "animeflv" | "seriesdonghua" | "donghualife" | "xiansear"
     item_id: str
     title: str
     url: str
@@ -95,27 +98,30 @@ async def search_unified(
     source: str = "all",
     limit: int = 30,
 ) -> list[UnifiedSearchItem]:
-    """Busca en CompucaliTV, AnimeYT y las 3 webs de Donghua en paralelo."""
+    """Busca en CompucaliTV, AnimeYT, AnimeFLV y las 3 webs de Donghua en paralelo."""
     clean_q = " ".join((query or "").split()).strip()
     if len(clean_q) < 2:
         return []
 
     want_ccv = source in {"all", "compucalitv"}
     want_ayt = source in {"all", "animeyt"}
+    want_afv = source in {"all", "animeflv"}
     want_dgh = source in {"all", "donghuas"} or source in DONGHUA_SITES
     dgh_site = source if source in DONGHUA_SITES else "all"
 
     ccv_task = search_compucalitv(clean_q, limit=18) if want_ccv else asyncio.sleep(0, result=[])
     ayt_task = search_animeyt(clean_q, limit=18) if want_ayt else asyncio.sleep(0, result=[])
+    afv_task = search_animeflv(clean_q, limit=18) if want_afv else asyncio.sleep(0, result=[])
     dgh_task = (
         search_donghuas(clean_q, site=dgh_site, limit=18)
         if want_dgh
         else asyncio.sleep(0, result=[])
     )
 
-    ccv_res, ayt_res, dgh_res = await asyncio.gather(
+    ccv_res, ayt_res, afv_res, dgh_res = await asyncio.gather(
         ccv_task,
         ayt_task,
+        afv_task,
         dgh_task,
         return_exceptions=True,
     )
@@ -163,6 +169,27 @@ async def search_unified(
     elif isinstance(ayt_res, Exception):
         logger.debug("Error buscando en AnimeYT (%s): %s", clean_q, ayt_res)
 
+    afv_items: list[UnifiedSearchItem] = []
+    if isinstance(afv_res, list):
+        for r in afv_res:
+            if not isinstance(r, AnimeFLVSearchResult):
+                continue
+            afv_items.append(
+                UnifiedSearchItem(
+                    source_site="animeflv",
+                    item_id=f"af_{r.post_id}",
+                    title=r.title,
+                    url=r.url,
+                    post_type=r.post_type or "animes",
+                    year=r.year,
+                    rating=r.rating,
+                    overview=r.overview,
+                    poster_url=r.poster_url,
+                )
+            )
+    elif isinstance(afv_res, Exception):
+        logger.debug("Error buscando en AnimeFLV (%s): %s", clean_q, afv_res)
+
     dgh_buckets: dict[str, list[UnifiedSearchItem]] = {
         "seriesdonghua": [],
         "donghualife": [],
@@ -191,6 +218,7 @@ async def search_unified(
     all_buckets: list[list[UnifiedSearchItem]] = [
         ccv_items,
         ayt_items,
+        afv_items,
         dgh_buckets["seriesdonghua"],
         dgh_buckets["donghualife"],
         dgh_buckets["xiansear"],

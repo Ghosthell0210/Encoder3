@@ -68,7 +68,6 @@ _DIRECT_HOST_PRIO: dict[str, int] = {
     "gdrive": 5,
     "dropbox": 6,
     "krakenfiles": 7,
-    "1fichier": 8,
 }
 
 _IGNORED_EXTERNAL_HOSTS = (
@@ -1647,7 +1646,7 @@ def rank_animeyt_sources(
     seen_dl: set[str] = set()
     for dl in sorted(post.downloads, key=_dl_priority):
         fhost = identify_file_host(dl.url)
-        if not fhost:
+        if not fhost or fhost == "1fichier" or "1fichier." in dl.url.lower():
             continue
         if dl.url not in seen_dl:
             seen_dl.add(dl.url)

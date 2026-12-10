@@ -283,6 +283,14 @@ class BotConfig:
     domain_min_delay_sec: float = 2.5
     domain_max_backoff_sec: float = 45.0
 
+    agent_enabled: bool = False
+    agent_webhook_url: str = ""
+    agent_auth_secret: str = ""
+    agent_timeout_sec: float = 5.0
+    agent_dedup_window_sec: int = 300
+    agent_log_max_mb: float = 2.0
+    agent_api_enabled: bool = False
+
     @classmethod
     def from_env(cls) -> BotConfig:
         base_dir = Path(__file__).resolve().parent
@@ -416,4 +424,11 @@ class BotConfig:
             web_proxy_pool=_env_str("WEB_PROXY_POOL") or _env_str("WEB_PROXY"),
             domain_min_delay_sec=max(0.0, min(30.0, _env_float("DOMAIN_MIN_DELAY_SEC", 2.5))),
             domain_max_backoff_sec=max(5.0, min(300.0, _env_float("DOMAIN_MAX_BACKOFF_SEC", 45.0))),
+            agent_enabled=_env_bool("AGENT_ENABLED", False),
+            agent_webhook_url=_env_str("AGENT_WEBHOOK_URL"),
+            agent_auth_secret=_env_str("AGENT_AUTH_SECRET"),
+            agent_timeout_sec=max(1.0, min(20.0, _env_float("AGENT_TIMEOUT_SEC", 5.0))),
+            agent_dedup_window_sec=max(10, _env_int("AGENT_DEDUP_WINDOW_SEC", 300)),
+            agent_log_max_mb=max(0.25, min(20.0, _env_float("AGENT_LOG_MAX_MB", 2.0))),
+            agent_api_enabled=_env_bool("AGENT_API_ENABLED", False),
         )

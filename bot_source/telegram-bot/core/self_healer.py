@@ -7,12 +7,18 @@ import contextlib
 import json
 import logging
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from config import BotConfig
 from core.database import Database
+from core.incident_reporter import (
+    IncidentReporter,
+    redact_secrets,
+    validate_diagnostic_payload,
+)
 from core.ui_helpers import DIVIDER, human_duration, safe_code, safe_send_message
 
 if TYPE_CHECKING:
@@ -86,26 +92,126 @@ class SelfHealingSupervisor:
         self._last_heal_attempt: dict[str, float] = {}
         self._consecutive_failures: dict[str, int] = {}
         self._last_loop_alert_at: float = 0.0
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._error_log_handler: logging.Handler | None = None
+
+        self.incident_reporter = IncidentReporter(
+            data_dir=config.data_dir,
+            base_dir=config.base_dir,
+            enabled=bool(getattr(config, "agent_enabled", False)),
+            webhook_url=str(getattr(config, "agent_webhook_url", "") or ""),
+            auth_secret=str(getattr(config, "agent_auth_secret", "") or ""),
+            timeout_sec=float(getattr(config, "agent_timeout_sec", 5.0) or 5.0),
+            dedup_window_sec=int(getattr(config, "agent_dedup_window_sec", 300) or 300),
+            log_max_mb=float(getattr(config, "agent_log_max_mb", 2.0) or 2.0),
+        )
+
+    def _schedule_incident_persist(self, incident: dict[str, Any]) -> None:
+        if not hasattr(self.db, "record_agent_incident") or getattr(self.db, "_conn", None) is None:
+            return
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop = asyncio.get_running_loop()
+        if loop is not None and not loop.is_closed():
+            def _enqueue() -> None:
+                asyncio.create_task(self.db.record_agent_incident(incident))
+
+            with contextlib.suppress(Exception):
+                loop.call_soon_threadsafe(_enqueue)
+
+    def report_incident(
+        self,
+        *,
+        source: str,
+        module: str,
+        severity: str = "error",
+        exception_type: str = "",
+        summary: str = "",
+        traceback_text: str = "",
+        exit_code: int | None = None,
+        extra_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        inc = self.incident_reporter.report_incident(
+            source=source,
+            module=module,
+            severity=severity,
+            exception_type=exception_type,
+            summary=summary,
+            traceback_text=traceback_text,
+            exit_code=exit_code,
+            extra_context=extra_context,
+        )
+        self._schedule_incident_persist(inc)
+        return inc
+
+    def install_logging_error_capture(self) -> None:
+        if self._error_log_handler is not None:
+            return
+        supervisor = self
+
+        class _IncidentLogHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.levelno < logging.ERROR:
+                    return
+                if record.name.startswith(("hydrocompress.incident_reporter", "hydrocompress.self_healer")):
+                    return
+                try:
+                    msg = record.getMessage()
+                    tb_text = ""
+                    exc_type = record.levelname
+                    if record.exc_info and record.exc_info[1] is not None:
+                        exc_type = type(record.exc_info[1]).__name__
+                        tb_text = "".join(traceback.format_exception(*record.exc_info))
+                    supervisor.report_incident(
+                        source="logger",
+                        module=record.name or "hydrocompress",
+                        severity="critical" if record.levelno >= logging.CRITICAL else "error",
+                        exception_type=exc_type,
+                        summary=msg,
+                        traceback_text=tb_text,
+                        extra_context={"logger_level": record.levelname, "lineno": record.lineno},
+                    )
+                except Exception:
+                    pass
+
+        handler = _IncidentLogHandler(level=logging.ERROR)
+        logging.getLogger().addHandler(handler)
+        self._error_log_handler = handler
 
     def install_loop_exception_handler(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self.install_logging_error_capture()
         previous_handler = loop.get_exception_handler()
 
         def _handler(target_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
             exc = context.get("exception")
             msg = str(context.get("message") or "Excepción asíncrona no controlada")
+            tb_text = ""
             if exc is not None:
+                tb_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
                 logger.error("Excepción global en event loop (%s): %s", msg, exc, exc_info=exc)
             else:
                 logger.error("Error global en event loop: %s", msg)
 
+            inc = self.report_incident(
+                source="asyncio_loop",
+                module="asyncio",
+                severity="critical",
+                exception_type=type(exc).__name__ if exc is not None else "AsyncioError",
+                summary=f"{msg}: {exc}" if exc is not None else msg,
+                traceback_text=tb_text,
+            )
+
             now = time.time()
             if self._running and (now - self._last_loop_alert_at >= 60.0):
                 self._last_loop_alert_at = now
-                detail = safe_code(f"{type(exc).__name__}: {exc}" if exc else msg, 320)
+                detail = safe_code(redact_secrets(f"{type(exc).__name__}: {exc}" if exc else msg), 320)
+                inc_tag = f" [`{inc['incident_id']}`]" if inc.get("incident_id") else ""
                 with contextlib.suppress(Exception):
                     target_loop.create_task(
                         self._notify_owner(
-                            "🤖 **Auto-Reparación · Alerta Asíncrona**\n"
+                            f"🤖 **Auto-Reparación · Alerta Asíncrona**{inc_tag}\n"
                             f"`{DIVIDER}`\n"
                             f"Se interceptó un error interno sin detener el bot:\n`{detail}`"
                         )
@@ -117,21 +223,73 @@ class SelfHealingSupervisor:
 
         loop.set_exception_handler(_handler)
 
+    async def handle_agent_diagnostic(self, raw_payload: Any) -> tuple[bool, dict[str, Any], str]:
+        """Valida, guarda y notifica al dueño un diagnóstico enviado por el agente externo."""
+        ok, diag, err_msg = validate_diagnostic_payload(raw_payload)
+        if not ok:
+            return False, {}, err_msg
+
+        if hasattr(self.db, "record_agent_diagnostic"):
+            await self.db.record_agent_diagnostic(diag)
+
+        self.incident_reporter._append_local_log(
+            {
+                "kind": "agent_diagnostic",
+                "diagnostic_id": diag["diagnostic_id"],
+                "incident_id": diag["incident_id"],
+                "timestamp": diag["received_at"],
+                "severity": diag["severity"],
+                "agent_name": diag["agent_name"],
+                "affected_module": diag["affected_module"],
+                "summary": diag["summary"],
+            }
+        )
+
+        inc_line = f"├ **Incidente:** `{safe_code(diag['incident_id'], 48)}`\n" if diag["incident_id"] else ""
+        mod_line = (
+            f"├ **Módulo afectado:** `{safe_code(diag['affected_module'], 64)}`\n"
+            if diag["affected_module"]
+            else ""
+        )
+        cause_txt = safe_code(diag["root_cause"] or diag["summary"], 380)
+        fix_txt = safe_code(diag["recommended_fix"] or "Sin sugerencia adicional", 420)
+        conf_pct = int(round(float(diag.get("confidence", 0.0)) * 100))
+        note = (
+            f"🧠 **Diagnóstico Externo Recibido (`{diag['diagnostic_id']}`)**\n"
+            f"`{DIVIDER}`\n"
+            f"{inc_line}"
+            f"├ **Agente:** `{safe_code(diag['agent_name'], 32)}` · **Severidad:** `{diag['severity']}` ({conf_pct}%)\n"
+            f"{mod_line}"
+            f"├ **Causa raíz:** `{cause_txt}`\n"
+            f"└ **Reparación sugerida:** `{fix_txt}`"
+        )
+        await self._notify_owner(note)
+        return True, diag, ""
+
     async def start(self) -> None:
         if self._running:
             return
         self._running = True
+        if self._loop is None:
+            with contextlib.suppress(RuntimeError):
+                self._loop = asyncio.get_running_loop()
+        self.install_logging_error_capture()
         self.stats.started_at = time.time()
         self._task = asyncio.create_task(self._watch_loop())
         logger.debug("Supervisor de Auto-Reparación iniciado (intervalo=%.0fs).", self.check_interval_sec)
 
     async def stop(self) -> None:
         self._running = False
+        if self._error_log_handler is not None:
+            with contextlib.suppress(Exception):
+                logging.getLogger().removeHandler(self._error_log_handler)
+            self._error_log_handler = None
         if self._task is not None:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+        self.incident_reporter.flush(timeout_sec=1.0)
 
     async def _notify_owner(self, text: str) -> None:
         if not self.config.owner_id:
@@ -289,12 +447,33 @@ class SelfHealingSupervisor:
             exit_code = crash_info.get("exit_code", "?")
             downtime = float(crash_info.get("downtime_sec", 0.0) or 0.0)
             reason = safe_code(crash_info.get("reason") or "Cierre inesperado del proceso", 340)
+            inc_id = str(crash_info.get("incident_id") or "").strip()
+            if inc_id and hasattr(self.db, "record_agent_incident"):
+                with contextlib.suppress(Exception):
+                    await self.db.record_agent_incident(
+                        {
+                            "incident_id": inc_id,
+                            "fingerprint": "",
+                            "severity": "critical",
+                            "source": "supervisor",
+                            "module": str(crash_info.get("module") or "bot"),
+                            "exception_type": str(crash_info.get("exception_type") or "ProcessCrash"),
+                            "exit_code": int(exit_code) if isinstance(exit_code, int) else None,
+                            "summary": str(crash_info.get("reason") or ""),
+                            "traceback": str(crash_info.get("traceback") or ""),
+                            "context": {"process_restarts": restarts, "downtime_sec": downtime},
+                            "sent_status": "supervisor_recorded",
+                            "timestamp": int(float(crash_info.get("recorded_at") or time.time())),
+                        }
+                    )
             self.stats.last_event_summary = f"Proceso recuperado (exit={exit_code})"
             self.stats.last_event_at = time.time()
+            inc_row = f"├ **Incidente:** `{safe_code(inc_id, 48)}`\n" if inc_id else ""
             await self._notify_owner(
                 "🤖 **Auto-Reparación · Proceso Recuperado**\n"
                 f"`{DIVIDER}`\n"
                 "El bot se detuvo inesperadamente y fue reiniciado automáticamente.\n\n"
+                f"{inc_row}"
                 f"├ **Código de salida:** `{exit_code}`\n"
                 f"├ **Tiempo de caída:** `{human_duration(downtime)}`\n"
                 f"├ **Reinicios en esta sesión:** `{restarts}`\n"

@@ -17,6 +17,7 @@ import signal
 import site
 import sys
 import tempfile
+import time
 
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
@@ -101,6 +102,7 @@ from core.uploader import DirectLinkStore
 from core.user_session import UserSessionManager
 from handlers.admin_handlers import register_admin_handlers
 from handlers.user_handlers import register_user_handlers
+from sites.animeflv import AnimeFLVHandler
 from sites.animeyt import AnimeYTHandler
 from sites.compucalitv import CompucaliTVHandler
 from sites.registry import register_site_handler
@@ -116,8 +118,8 @@ logger = logging.getLogger("hydrocompress")
 
 USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("start", "Inicio rápido y menú principal"),
-    BotCommand("buscar", "Buscar en CompucaliTV y AnimeYT"),
-    BotCommand("anime", "Buscar anime directo en AnimeYT"),
+    BotCommand("buscar", "Buscar en CompucaliTV, AnimeYT, AnimeFLV y Donghuas"),
+    BotCommand("anime", "Buscar anime en AnimeYT y AnimeFLV"),
     BotCommand("estrenos", "Ver estrenos de películas, series y animes"),
     BotCommand("ranking", "Ver ranking y tendencias de CompucaliTV"),
     BotCommand("help", "Guía de uso y lista de comandos"),
@@ -152,6 +154,7 @@ OWNER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("reiniciar", "Reiniciar el bot (avisa si hay trabajos en cola)"),
     BotCommand("proxy", "Configurar o probar proxies anti-bloqueo"),
     BotCommand("audit", "Auditar salud de todos los módulos y plugins"),
+    BotCommand("incidentes", "Ver historial de incidentes y diagnósticos"),
     BotCommand("users", "Ver usuarios autorizados (lista blanca)"),
     BotCommand("adduser", "Autorizar usuario por ID"),
     BotCommand("deluser", "Quitar usuario de la lista blanca"),
@@ -366,6 +369,32 @@ async def main() -> None:
     )
     self_healer.install_loop_exception_handler(_MAIN_LOOP)
 
+    def _build_agent_status_snapshot() -> dict[str, object]:
+        active_jobs, pending_jobs = queue_mgr.get_queue_snapshot()
+        return {
+            "bot_username": "",
+            "uptime_sec": round(max(0.0, time.time() - self_healer.stats.started_at), 1),
+            "queue": {
+                "active": len(active_jobs),
+                "pending": len(pending_jobs),
+                "concurrency": queue_mgr.concurrency_limit,
+                "threads_per_job": queue_mgr.threads_per_job(),
+            },
+            "self_healer": {
+                "internal_restarts": self_healer.stats.internal_restarts,
+                "process_restarts": self_healer.stats.process_restarts,
+                "last_event_summary": self_healer.stats.last_event_summary,
+                "subsystem_restarts": dict(self_healer.stats.subsystem_restarts),
+            },
+            "user_session": user_session.status_label(),
+        }
+
+    direct_store.set_agent_callbacks(
+        db=db,
+        status_provider=_build_agent_status_snapshot,
+        diagnostic_handler=self_healer.handle_agent_diagnostic,
+    )
+
     restart_state = {"requested": False}
 
     async def _request_clean_restart() -> None:
@@ -399,6 +428,7 @@ async def main() -> None:
     register_site_handler(XiansearHandler())
     register_site_handler(CompucaliTVHandler())
     register_site_handler(AnimeYTHandler())
+    register_site_handler(AnimeFLVHandler())
 
     await direct_store.start()
     await app.start()

@@ -632,6 +632,38 @@ def register_admin_handlers(
         await db.set_setting("user_session_string", "")
         await message.reply_text("🔌 Cuenta de Telegram desvinculada y sesión eliminada.")
 
+    @app.on_message(filters.command(["incidentes", "incidents"]))
+    async def cmd_incidents(_client: Client, message: Message) -> None:
+        if not await _is_owner(message):
+            return
+        incidents = await db.list_agent_incidents(limit=6) if hasattr(db, "list_agent_incidents") else []
+        diagnostics = await db.list_agent_diagnostics(limit=4) if hasattr(db, "list_agent_diagnostics") else []
+        agent_on = bool(getattr(config, "agent_enabled", False) and getattr(config, "agent_webhook_url", ""))
+        api_on = bool(getattr(config, "agent_api_enabled", False) and getattr(config, "agent_auth_secret", ""))
+        lines = [
+            "🩺 **Diagnósticos e Incidentes (IA Externa)**",
+            f"`{DIVIDER}`",
+            f"├ **Webhook saliente:** `{'Activo' if agent_on else 'Solo local'}` · **API agente:** `{'ON' if api_on else 'OFF'}`",
+        ]
+        if incidents:
+            lines.append("├ **Últimos incidentes:**")
+            for inc in incidents:
+                lines.append(
+                    f"• `{inc.incident_id}` [`{inc.severity}`] `{safe_code(inc.module, 22)}` — `{safe_code(inc.summary, 90)}`"
+                )
+        else:
+            lines.append("├ **Últimos incidentes:** `Sin incidentes registrados`")
+        if diagnostics:
+            lines.append("└ **Últimos diagnósticos IA:**")
+            for dg in diagnostics:
+                ref = f" ({dg.incident_id})" if dg.incident_id else ""
+                lines.append(
+                    f"• `{dg.diagnostic_id}`{ref}: `{safe_code(dg.root_cause or dg.summary, 95)}`"
+                )
+        else:
+            lines.append("└ **Últimos diagnósticos IA:** `Sin diagnósticos recibidos`")
+        await safe_reply_text(message, "\n".join(lines), disable_web_page_preview=True)
+
     @app.on_message(filters.private & filters.text & ~filters.regex(r"^/"), group=-1)
     async def handle_login_steps(_client: Client, message: Message) -> None:
         if not await _is_owner(message):

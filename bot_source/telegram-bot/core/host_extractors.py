@@ -878,9 +878,102 @@ async def _extract_1fichier(url: str) -> ExtractedHostLink:
 
 
 async def _extract_transfer_it(url: str) -> ExtractedHostLink:
+    parsed = urlparse(url)
+    m_tid = re.search(r"/t/([A-Za-z0-9_-]{4,48})", parsed.path or "")
+    if m_tid:
+        xh = m_tid.group(1)
+        api_hdrs = {
+            "User-Agent": _UA,
+            "Origin": "https://transfer.it",
+            "Referer": "https://transfer.it/",
+            "Content-Type": "application/json",
+        }
+        try:
+            timeout = aiohttp.ClientTimeout(total=20)
+            async with aiohttp.ClientSession(timeout=timeout, headers=api_hdrs) as sess:
+                async with sess.post(
+                    f"https://g.api.mega.co.nz/cs?id=1&x={xh}",
+                    json=[{"a": "f", "c": 1, "r": 1, "xnc": 1}],
+                ) as resp:
+                    if resp.status in (404, 410):
+                        raise HostLinkError("Transfer.it: el archivo fue eliminado o expiró (HTTP 404).")
+                    list_data = await resp.json(content_type=None)
+                if isinstance(list_data, int) or (
+                    isinstance(list_data, list) and list_data and isinstance(list_data[0], int)
+                ):
+                    err_code = list_data if isinstance(list_data, int) else int(list_data[0])
+                    if err_code in (-2, -6, -8, -9, -11, -16):
+                        raise HostLinkError(
+                            f"Transfer.it: el enlace expiró, fue eliminado o no existe (código {err_code})."
+                        )
+                nodes_root = list_data[0] if isinstance(list_data, list) and list_data else {}
+                raw_nodes = nodes_root.get("f", []) if isinstance(nodes_root, dict) else []
+                file_nodes = [
+                    n for n in raw_nodes if isinstance(n, dict) and n.get("t") == 0 and n.get("h")
+                ]
+                if file_nodes:
+                    # Priorizar archivos de video/archivo comprimido más grandes si hay varios nodos
+                    chosen = max(file_nodes, key=lambda n: int(n.get("s") or 0))
+                    node_id = str(chosen["h"])
+                    size_bytes = int(chosen.get("s") or 0)
+                    fname = f"transfer_{xh}.mp4"
+                    raw_at = str(chosen.get("a") or "")
+                    raw_k = str(chosen.get("k") or "")
+                    if raw_at and ":" in raw_k:
+                        with contextlib.suppress(Exception):
+                            from core.mega_dl import (
+                                _b64_to_bytes,
+                                _decrypt_attrs,
+                                _fold_file_key,
+                                _normalize_aes_key_32,
+                            )
+
+                            key_b64 = raw_k.split(":", 1)[1]
+                            full_k = _b64_to_bytes(key_b64)
+                            if len(full_k) >= 32:
+                                f_key = _fold_file_key(_normalize_aes_key_32(full_k))
+                                attrs = _decrypt_attrs(raw_at, f_key)
+                                dec_name = str(attrs.get("n") or "").strip()
+                                if dec_name:
+                                    fname = dec_name
+
+                    async with sess.post(
+                        f"https://g.api.mega.co.nz/cs?id=2&x={xh}",
+                        json=[{"a": "g", "n": node_id, "pt": 1, "g": 1, "ssl": 1}],
+                    ) as g_resp:
+                        if g_resp.status in (404, 410):
+                            raise HostLinkError("Transfer.it: el archivo fue eliminado o expiró (HTTP 404).")
+                        dl_data = await g_resp.json(content_type=None)
+                    dl_obj = dl_data[0] if isinstance(dl_data, list) and dl_data else dl_data
+                    if isinstance(dl_obj, int) and dl_obj in (-2, -6, -8, -9, -11, -16):
+                        raise HostLinkError(
+                            f"Transfer.it: el enlace expiró o fue eliminado (código {dl_obj})."
+                        )
+                    if isinstance(dl_obj, dict):
+                        direct_g = str(dl_obj.get("g") or "").strip()
+                        if dl_obj.get("s"):
+                            size_bytes = int(dl_obj.get("s") or size_bytes)
+                        if direct_g.startswith(("http://", "https://")):
+                            return ExtractedHostLink(
+                                host="transfer",
+                                direct_url=direct_g,
+                                filename=fname,
+                                size_bytes=size_bytes,
+                                headers={"Referer": "https://transfer.it/", "Origin": "https://transfer.it"},
+                            )
+        except HostLinkError:
+            raise
+        except Exception as exc:
+            logger.debug("Transfer.it API nativa fallback a HTML/Chromium (%s): %s", xh, exc)
+
     status, html, _, final_url = await _http_get_text(url)
+    if status in (404, 410):
+        raise HostLinkError(f"Transfer.it: el archivo fue eliminado o no existe (HTTP {status}).")
     if status >= 400:
         raise RuntimeError(f"Transfer.it devolvió HTTP {status}.")
+    low = (html or "").lower()
+    if any(m in low for m in ("transfer expired", "no longer available", "file not found", "enlace expirado")):
+        raise HostLinkError("Transfer.it: el enlace expiró o fue eliminado (404).")
     m = re.search(
         r'href="(https?://[^"]+(?:/download/|/dl/|download\?|\.(?:mp4|mkv|avi|rar|zip|7z))[^"]*)"',
         html,
@@ -898,6 +991,8 @@ async def _extract_transfer_it(url: str) -> ExtractedHostLink:
 
 async def _extract_videoapp(url: str) -> ExtractedHostLink:
     status, html, _, final_url = await _http_get_text(url)
+    if status in (404, 410):
+        raise HostLinkError(f"VideoApp: el video fue eliminado o no existe (HTTP {status}).")
     if status >= 400:
         raise RuntimeError(f"VideoApp devolvió HTTP {status}.")
     m_src = re.search(r'sources:\s*\[\s*\{\s*file:\s*["\'](https?://[^"\']+\.m3u8[^"\']*)["\']', html, re.IGNORECASE)

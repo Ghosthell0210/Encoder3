@@ -274,7 +274,7 @@ def build_main_menu_keyboard(is_owner: bool, auto_mode: bool = False) -> InlineK
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton("🔎 Buscador (Cine y Anime)", callback_data="menu:buscar"),
-            InlineKeyboardButton("🌸 Buscar en AnimeYT", callback_data="menu:animet"),
+            InlineKeyboardButton("🌸 Buscar Anime", callback_data="menu:animet"),
         ],
         [
             InlineKeyboardButton("📊 Mis Estadísticas", callback_data="menu:stats"),
@@ -1142,25 +1142,46 @@ def build_compucali_search_keyboard(
 
 def build_animeyt_search_keyboard(
     search_id: str,
-    results: list[AnimeYTSearchResult],
+    results: list[Any],
     page: int = 0,
     per_page: int = 6,
+    active_source: str = "all",
+    show_source_filters: bool = False,
 ) -> InlineKeyboardMarkup:
-    """Construye teclado interactivo para resultados de búsqueda en AnimeYT."""
-    total = len(results)
+    """Construye teclado interactivo para resultados de búsqueda de anime (AnimeYT + AnimeFLV)."""
+    if active_source in {"animeyt", "animeflv"}:
+        filtered = [r for r in results if getattr(r, "source_site", "animeyt") == active_source]
+    else:
+        filtered = list(results)
+    total = len(filtered)
     total_pages = max(1, (total + per_page - 1) // per_page)
     page = max(0, min(page, total_pages - 1))
     start = page * per_page
-    slice_items = results[start : start + per_page]
+    slice_items = filtered[start : start + per_page]
+
+    def _flt(code: str, lbl: str) -> str:
+        return f"✅ {lbl}" if active_source == code else lbl
 
     rows: list[list[InlineKeyboardButton]] = []
+    if show_source_filters or any(getattr(r, "source_site", "animeyt") == "animeflv" for r in results):
+        rows.append(
+            [
+                InlineKeyboardButton(_flt("all", "Todo"), callback_data=f"ayt:flt:{search_id}:all"),
+                InlineKeyboardButton(_flt("animeyt", "🌸 AnimeYT"), callback_data=f"ayt:flt:{search_id}:animeyt"),
+                InlineKeyboardButton(_flt("animeflv", "🍥 AnimeFLV"), callback_data=f"ayt:flt:{search_id}:animeflv"),
+            ]
+        )
+
     for item in slice_items:
-        lbl = f"🌸 {item.title}"
+        src = getattr(item, "source_site", "animeyt")
+        badge = getattr(item, "site_badge", "") or ("🍥" if src == "animeflv" else "🌸")
+        pick_id = getattr(item, "item_id", "") or getattr(item, "post_id", "")
+        lbl = f"{badge} {item.title}"
         rows.append(
             [
                 InlineKeyboardButton(
                     lbl[:52],
-                    callback_data=f"ayt:pick:{search_id}:{item.post_id}",
+                    callback_data=f"ayt:pick:{search_id}:{pick_id}",
                 )
             ]
         )
@@ -1208,11 +1229,14 @@ def build_unified_search_keyboard(
             InlineKeyboardButton(_src_lbl("all", "Todo"), callback_data=f"uni:flt:{search_id}:all"),
             InlineKeyboardButton(_src_lbl("compucalitv", "Compucali"), callback_data=f"uni:flt:{search_id}:compucalitv"),
             InlineKeyboardButton(_src_lbl("animeyt", "AnimeYT"), callback_data=f"uni:flt:{search_id}:animeyt"),
+            InlineKeyboardButton(_src_lbl("animeflv", "AnimeFLV"), callback_data=f"uni:flt:{search_id}:animeflv"),
+        ],
+        [
             InlineKeyboardButton(
                 f"{'✅ ' if donghua_active else ''}🐉 Donghuas",
                 callback_data=f"uni:flt:{search_id}:donghuas",
             ),
-        ]
+        ],
     ]
     if donghua_active:
         rows.append(

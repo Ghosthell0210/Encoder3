@@ -12,6 +12,11 @@ from typing import Any
 from hydrogram import Client
 
 from config import BotConfig
+from core.animeflv import (
+    build_animeflv_series_catalog,
+    fetch_animeflv_post,
+    is_animeflv_url,
+)
 from core.animeyt import (
     build_animeyt_series_catalog,
     fetch_animeyt_post,
@@ -46,6 +51,7 @@ def is_series_watch_url(url: str) -> bool:
         return False
     return bool(
         is_animeyt_url(clean)
+        or is_animeflv_url(clean)
         or is_compucalitv_series_url(clean)
         or is_likely_series_url(clean)
     )
@@ -174,6 +180,13 @@ class LiveChannelMonitor:
                 overview = getattr(ayt_post, "overview", "") or ""
                 cat = build_animeyt_series_catalog(ayt_post)
                 return cat, poster_url, overview
+        if is_animeflv_url(url):
+            afv_post = await fetch_animeflv_post(url)
+            if afv_post is not None:
+                poster_url = getattr(afv_post, "poster_url", "") or ""
+                overview = getattr(afv_post, "overview", "") or ""
+                cat = build_animeflv_series_catalog(afv_post)
+                return cat, poster_url, overview
         cat = await extract_series_catalog(url, bin_dir=self.config.bin_dir)
         if cat is not None:
             poster_url = poster_url or getattr(cat, "poster_url", "") or ""
@@ -273,7 +286,11 @@ class LiveChannelMonitor:
                 "source_site": (
                     "animeyt"
                     if is_animeyt_url(ch.channel_url)
-                    else ("compucalitv" if is_compucalitv_url(ch.channel_url) else "series")
+                    else (
+                        "animeflv"
+                        if is_animeflv_url(ch.channel_url)
+                        else ("compucalitv" if is_compucalitv_url(ch.channel_url) else "series")
+                    )
                 ),
             }
             job = CompressionJob(

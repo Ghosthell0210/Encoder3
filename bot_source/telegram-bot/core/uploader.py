@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import inspect
 import ipaddress
 import json
@@ -97,6 +98,25 @@ except ImportError:
         return [], [], []
     def plan_animeyt_download_candidates(*args: Any, **kwargs: Any) -> list[tuple[str, str]]:  # type: ignore
         return []
+
+try:
+    from core.animeflv import (
+        fetch_animeflv_post,
+        is_animeflv_url,
+        is_direct_animeflv_player_url,
+        plan_animeflv_download_candidates,
+        rank_animeflv_sources,
+    )
+except ImportError:
+    fetch_animeflv_post = None  # type: ignore
+    def is_animeflv_url(url: str) -> bool:  # type: ignore
+        return False
+    def is_direct_animeflv_player_url(*args: Any, **kwargs: Any) -> bool:  # type: ignore
+        return False
+    def rank_animeflv_sources(*args: Any, **kwargs: Any) -> tuple[list[str], list[str], list[str]]:  # type: ignore
+        return [], [], []
+    def plan_animeflv_download_candidates(*args: Any, **kwargs: Any) -> list[tuple[str, str]]:  # type: ignore
+        return []
 from core import net_guard
 from core.archive_tools import (
     DEFAULT_WORKSPACE_TTL_HOURS,
@@ -116,6 +136,12 @@ from core.ffmpeg_bootstrap import (
     has_curl_cffi,
 )
 from core.ffmpeg_engine import JobCancelledError
+from core.incident_reporter import (
+    read_recent_incidents_from_file,
+    read_redacted_log_tail,
+    redact_secrets,
+    redact_structure,
+)
 from core.host_extractors import (
     BrowserDownloadRequiredError,
     HostFolder,
@@ -1602,6 +1628,69 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
             raise
         except Exception as exc:
             logger.debug("Probe dedicado AnimeYT falló (%s): %s", url[:60], exc)
+
+    if is_animeflv_url(url) and fetch_animeflv_post is not None:
+        try:
+            afv_post = await fetch_animeflv_post(url)
+            if afv_post is not None:
+                by_height_afv: dict[int, UrlQualityOption] = {}
+                for dl in afv_post.downloads:
+                    fhost = identify_file_host(dl.url)
+                    if not fhost or fhost == "1fichier":
+                        continue
+                    h = dl.height or 720
+                    if h not in by_height_afv:
+                        by_height_afv[h] = UrlQualityOption(
+                            format_id=dl.url,
+                            height=h,
+                            label=f"{h}p",
+                            estimated_bytes=dl.size_bytes,
+                        )
+                for ps in afv_post.player_sources:
+                    if identify_file_host(ps.url) == "1fichier":
+                        continue
+                    h = ps.height or 720
+                    if h not in by_height_afv:
+                        by_height_afv[h] = UrlQualityOption(
+                            format_id=ps.url,
+                            height=h,
+                            label=f"{h}p",
+                        )
+                qualities_afv = sorted(by_height_afv.values(), key=lambda q: q.height, reverse=True)[:6]
+                audio_opts_afv = [
+                    AudioTrackOption(lang_code=code, label=lbl)
+                    for code, lbl in (getattr(afv_post, "audio_options", None) or [])
+                ]
+                servers_afv: list[str] = []
+                for dl in afv_post.downloads:
+                    fh = identify_file_host(dl.url)
+                    if fh and fh != "1fichier":
+                        lbl = fh.title()
+                        if lbl not in servers_afv:
+                            servers_afv.append(lbl)
+                for ps in afv_post.player_sources:
+                    lbl = (ps.label or "Embed").strip()
+                    if lbl and "1fichier" not in lbl.lower() and lbl not in servers_afv:
+                        servers_afv.append(lbl)
+                return UrlProbeResult(
+                    url=afv_post.url,
+                    title=afv_post.title or "AnimeFLV",
+                    extractor_key="animeflv",
+                    media_id=str(afv_post.post_id),
+                    qualities=qualities_afv,
+                    audio_tracks=audio_opts_afv,
+                    rescued_by_playwright=bool(qualities_afv or afv_post.player_sources or afv_post.downloads),
+                    poster_url=getattr(afv_post, "poster_url", "") or "",
+                    overview=getattr(afv_post, "overview", "") or "",
+                    year=getattr(afv_post, "year", "") or "",
+                    rating=getattr(afv_post, "rating", "") or "",
+                    genres=list(getattr(afv_post, "genres", None) or []),
+                    servers=servers_afv,
+                )
+        except ValueError:
+            raise
+        except Exception as exc:
+            logger.debug("Probe dedicado AnimeFLV falló (%s): %s", url[:60], exc)
 
     host = identify_file_host(url)
     if host in {"mega", "gofile"} or (host == "megaup" and "/folder/" in url.lower()):
@@ -3234,6 +3323,7 @@ async def download_from_url(
             host_embed_errs: list[str] = []
             magnet_errs: list[str] = []
             attempted_urls: set[str] = set()
+            broken_urls: set[str] = set()
             has_direct_or_embed = bool(host_urls or embeds)
 
             def _src_label(src_u: str) -> str:
@@ -3272,6 +3362,17 @@ async def download_from_url(
                             local_err = err_e.splitlines()[-1][:100]
                             if not imp and any(tok in err_e.lower() for tok in _non_antibot_ytdlp):
                                 break
+                if identify_file_host(embed_u) == "videoapp":
+                    with contextlib.suppress(HostLinkError, BrowserDownloadRequiredError, Exception):
+                        va_ext = await resolve_host_link(embed_u)
+                        if va_ext and va_ext.direct_url:
+                            va_out = dest_dir / f"{Path(filename_hint).stem or 'pelicula'}.mp4"
+                            va_hdrs = {**emb_hdrs, **(va_ext.headers or {})}
+                            ff_va = await _ffmpeg_stream_copy_download(
+                                va_ext.direct_url, va_out, va_hdrs, cancel_event
+                            )
+                            if ff_va is not None:
+                                return ff_va
                 try:
                     inner = await sniff_web_media(embed_u, bin_dir=bin_dir, timeout_sec=26.0)
                     raw_inner_hdrs = dict(getattr(inner, "headers", None) or {})
@@ -3358,8 +3459,9 @@ async def download_from_url(
                                     return ff_m2
                         if fam:
                             failed_cdn_families.add(fam)
-                    if not sorted_inner and not local_err:
-                        local_err = "sin streams disponibles en embed"
+                    if not sorted_inner:
+                        if not local_err or "unsupported url" in local_err.lower():
+                            local_err = "sin streams disponibles o reproductor no soportado"
                 except (JobCancelledError, ValueError):
                     raise
                 except Exception as exc:
@@ -3759,8 +3861,13 @@ async def download_from_url(
                 )
 
             async def _try_ccv_host(host_u: str) -> Path | None:
+                norm_host_u = host_u.strip()
+                if norm_host_u in broken_urls:
+                    return None
                 try:
-                    group_urls = part_groups.get(host_u.strip(), [host_u])
+                    group_urls = part_groups.get(norm_host_u, [host_u])
+                    if any(g_u.strip() in broken_urls for g_u in group_urls):
+                        return None
                     for g_u in group_urls:
                         attempted_urls.add(g_u.strip())
 
@@ -3813,7 +3920,14 @@ async def download_from_url(
                 except (JobCancelledError, ValueError):
                     raise
                 except Exception as exc:
-                    msg_h = f"{_src_label(host_u)}: {str(exc)[:100]}"
+                    err_cat, _ = classify_download_error(exc)
+                    if err_cat == "not_found":
+                        broken_urls.add(norm_host_u)
+                        for g_u in part_groups.get(norm_host_u, [host_u]):
+                            broken_urls.add(g_u.strip())
+                        msg_h = f"{_src_label(host_u)}: archivo eliminado o no encontrado (404)"
+                    else:
+                        msg_h = f"{_src_label(host_u)}: {str(exc)[:100]}"
                     ccv_errs.append(msg_h)
                     host_embed_errs.append(msg_h)
                     return None
@@ -4019,7 +4133,12 @@ async def download_from_url(
                             ayt_errs.append(err_e.splitlines()[-1][:120])
                 return await _try_ayt_sniff_target(embed_u, embed_u)
 
+            broken_ayt_urls: set[str] = set()
+
             async def _try_ayt_host(host_u: str) -> Path | None:
+                norm_hu = host_u.strip()
+                if norm_hu in broken_ayt_urls or identify_file_host(norm_hu) == "1fichier":
+                    return None
                 try:
                     if is_mega_url(host_u):
                         return await download_mega_url(
@@ -4034,6 +4153,8 @@ async def download_from_url(
                 except (JobCancelledError, ValueError):
                     raise
                 except Exception as exc:
+                    if classify_download_error(exc)[0] == "not_found":
+                        broken_ayt_urls.add(norm_hu)
                     ayt_errs.append(str(exc)[:120])
                     return None
 
@@ -4076,6 +4197,212 @@ async def download_from_url(
 
             tail_ayt = ayt_errs[-1] if ayt_errs else "sin fuentes disponibles"
             raise RuntimeError(f"No se pudo descargar '{ayt_post.title}' desde AnimeYT ({tail_ayt}).")
+
+    if is_animeflv_url(url) and fetch_animeflv_post is not None:
+        afv_post = await fetch_animeflv_post(url)
+        if afv_post is not None:
+            if (
+                afv_post.post_type == "anime"
+                and afv_post.episodes
+                and not afv_post.downloads
+                and not afv_post.player_sources
+            ):
+                raise RuntimeError(
+                    f"'{afv_post.title}' es un anime con {len(afv_post.episodes)} capítulo(s). "
+                    "Envía el enlace en el chat o ábrelo desde /anime o /buscar para elegir episodio."
+                )
+            filename_hint = filename_hint or f"{afv_post.title}.mp4"
+            excluded_afv = {str(u).strip() for u in (excluded_source_urls or []) if str(u).strip()}
+            planned_afv = [
+                (k, u)
+                for k, u in plan_animeflv_download_candidates(
+                    afv_post,
+                    max_height=max_height,
+                    audio_lang=audio_lang,
+                )
+                if u.strip() not in excluded_afv and identify_file_host(u) != "1fichier" and "1fichier." not in u.lower()
+            ]
+            ytdlp_afv = await asyncio.to_thread(ensure_ytdlp, bin_dir)
+            afv_errs: list[str] = []
+            broken_afv_urls: set[str] = set()
+
+            async def _try_afv_sniff_target(target_u: str, referer_u: str) -> Path | None:
+                try:
+                    inner = await sniff_web_media(target_u, bin_dir=bin_dir, timeout_sec=28.0)
+                    inner_hdrs = {**extra_headers, **inner.headers}
+                    if not any(k.lower() == "referer" for k in inner.headers):
+                        inner_hdrs["Referer"] = referer_u
+                    inner_ck = write_netscape_cookies(inner.cookies, dest_dir / "cookies_afv.txt") if inner.cookies else None
+                    sorted_inner = await _sort_candidates_by_resolution_and_size(
+                        inner.media_urls, max_height=max_height, headers=inner_hdrs
+                    )
+                    non_audio = [u for u in sorted_inner if not _is_audio_only_hls_url(u)]
+                    if non_audio:
+                        sorted_inner = non_audio
+                    failed_cdn_families: set[str] = set()
+                    for m_u in sorted_inner[:4]:
+                        m_u = _validate_external_url(m_u)
+                        fam = _hls_cdn_family_key(m_u)
+                        if fam and fam in failed_cdn_families:
+                            continue
+                        if ytdlp_afv:
+                            rc_m, f_m, err_m = await _run_ytdlp_download(
+                                ytdlp_afv,
+                                m_u,
+                                dest_dir,
+                                cancel_event,
+                                max_height,
+                                inner_hdrs,
+                                cookies_file=inner_ck,
+                                on_progress=on_progress,
+                                audio_lang=audio_lang,
+                            )
+                            if rc_m == 0 and f_m is not None:
+                                return f_m
+                            if err_m:
+                                afv_errs.append(err_m.splitlines()[-1][:120])
+                        resolved_m = _validate_external_url(
+                            await _resolve_hls_variant_for_height(m_u, inner_hdrs, max_height)
+                        )
+                        ff_m = await _ffmpeg_stream_copy_download(
+                            resolved_m,
+                            dest_dir / f"{Path(filename_hint).stem or 'anime'}.mp4",
+                            inner_hdrs,
+                            cancel_event,
+                        )
+                        if ff_m is not None:
+                            return ff_m
+                        if any(tok in resolved_m.lower() for tok in (".m3u8", "master.txt", "playlist")):
+                            hls_m = await _curl_cffi_hls_download(
+                                resolved_m,
+                                dest_dir / f"{Path(filename_hint).stem or 'anime'}.mp4",
+                                inner_hdrs,
+                                cancel_event,
+                                on_progress=on_progress,
+                            )
+                            if hls_m is not None:
+                                return hls_m
+                        if fam:
+                            failed_cdn_families.add(fam)
+                except (JobCancelledError, ValueError):
+                    raise
+                except Exception as exc:
+                    afv_errs.append(str(exc)[:120])
+                return None
+
+            async def _try_afv_host(host_u: str) -> Path | None:
+                norm_hu = host_u.strip()
+                if norm_hu in broken_afv_urls or identify_file_host(norm_hu) == "1fichier" or "1fichier." in norm_hu.lower():
+                    return None
+                try:
+                    await _emit_stage(f"Probando servidor {format_compucali_provider_label('', host_u)}...")
+                    if is_mega_url(host_u):
+                        return await download_mega_url(
+                            _validate_external_url(host_u), dest_dir, cancel_event, on_progress, bin_dir
+                        )
+                    return await _download_host_with_recovery(
+                        host_u,
+                        host_hint=identify_file_host(host_u),
+                        cur_headers=extra_headers,
+                        cur_filename_hint=filename_hint or "animeflv.mp4",
+                    )
+                except (JobCancelledError, ValueError):
+                    raise
+                except Exception as exc:
+                    err_cat, _ = classify_download_error(exc)
+                    if err_cat == "not_found":
+                        broken_afv_urls.add(norm_hu)
+                        afv_errs.append(
+                            f"{format_compucali_provider_label('', host_u)}: archivo eliminado o no encontrado (404)"
+                        )
+                    else:
+                        afv_errs.append(f"{format_compucali_provider_label('', host_u)}: {str(exc)[:100]}")
+                    return None
+
+            async def _try_afv_embed(embed_u: str) -> Path | None:
+                if embed_u.strip() in broken_afv_urls or identify_file_host(embed_u) == "1fichier":
+                    return None
+                if is_mega_url(embed_u):
+                    mega_u = re.sub(r"/embed/", "/file/", embed_u, count=1)
+                    try:
+                        return await download_mega_url(
+                            _validate_external_url(mega_u), dest_dir, cancel_event, on_progress, bin_dir
+                        )
+                    except (JobCancelledError, ValueError):
+                        raise
+                    except Exception as exc:
+                        if classify_download_error(exc)[0] == "not_found":
+                            broken_afv_urls.add(embed_u.strip())
+                        afv_errs.append(f"Mega: {str(exc)[:100]}")
+                        return None
+                emb_hdrs = {**extra_headers, "Referer": afv_post.url}
+                if is_direct_animeflv_player_url(embed_u, afv_post):
+                    try:
+                        direct_u = _validate_external_url(embed_u)
+                        ext_p = Path(urlparse(direct_u).path).suffix.lower()
+                        if ext_p not in {".mp4", ".mkv", ".webm", ".mov", ".m4v"}:
+                            ext_p = ".mp4"
+                        out_fn = f"{Path(filename_hint).stem or 'animeflv'}{ext_p}"
+                        out_p = await _stream_direct_http_or_curl(
+                            direct_u, dest_dir / out_fn, emb_hdrs, cancel_event, 0, on_progress
+                        )
+                        if out_p is not None and out_p.is_file():
+                            return out_p
+                    except (JobCancelledError, ValueError):
+                        raise
+                    except Exception as exc:
+                        if classify_download_error(exc)[0] == "not_found":
+                            broken_afv_urls.add(embed_u.strip())
+                        afv_errs.append(str(exc)[:120])
+                if ytdlp_afv:
+                    for imp in (False, True) if has_curl_cffi() else (False,):
+                        rc_e, f_e, err_e = await _run_ytdlp_download(
+                            ytdlp_afv,
+                            embed_u,
+                            dest_dir,
+                            cancel_event,
+                            max_height,
+                            emb_hdrs,
+                            impersonate=imp,
+                            on_progress=on_progress,
+                            audio_lang=audio_lang,
+                        )
+                        if rc_e == 0 and f_e is not None:
+                            return f_e
+                        if err_e:
+                            low_ee = err_e.lower()
+                            if "unsupported url" not in low_ee:
+                                afv_errs.append(err_e.splitlines()[-1][:120])
+                            if any(tok in low_ee for tok in ("404", "not found", "removed")):
+                                broken_afv_urls.add(embed_u.strip())
+                                break
+                            if not imp and "unsupported url" in low_ee:
+                                break
+                return await _try_afv_sniff_target(embed_u, afv_post.url)
+
+            hosts_tried = 0
+            embeds_tried = 0
+            for cand_kind, cand_u in planned_afv:
+                if cand_kind == "host":
+                    if hosts_tried >= 8:
+                        continue
+                    hosts_tried += 1
+                    res = await _try_afv_host(cand_u)
+                else:
+                    if embeds_tried >= 6:
+                        continue
+                    embeds_tried += 1
+                    await _emit_stage(f"Probando reproductor {format_compucali_provider_label('', cand_u)}...")
+                    res = await _try_afv_embed(cand_u)
+                if res is not None:
+                    return _apply_curated_filename(res, afv_post.title, filename_hint)
+
+            page_sniff_res = await _try_afv_sniff_target(afv_post.url, afv_post.url)
+            if page_sniff_res is not None:
+                return _apply_curated_filename(page_sniff_res, afv_post.title, filename_hint)
+
+            tail_afv = afv_errs[-1] if afv_errs else "sin fuentes disponibles"
+            raise RuntimeError(f"No se pudo descargar '{afv_post.title}' desde AnimeFLV ({tail_afv}).")
 
     orig_url = url
     host = identify_file_host(url)
@@ -4505,7 +4832,21 @@ class DirectLinkStore:
         self.detected_public_ip: str = ""
         data_dir = Path(getattr(config, "data_dir", Path(".")))
         self._ws_links_file: Path = data_dir / "workspace_links.json"
+        self._agent_db: Any | None = None
+        self._agent_status_provider: Callable[[], dict[str, Any]] | None = None
+        self._agent_diagnostic_handler: Callable[[Any], Awaitable[tuple[bool, dict[str, Any], str]]] | None = None
         self._load_workspace_tokens()
+
+    def set_agent_callbacks(
+        self,
+        *,
+        db: Any | None = None,
+        status_provider: Callable[[], dict[str, Any]] | None = None,
+        diagnostic_handler: Callable[[Any], Awaitable[tuple[bool, dict[str, Any], str]]] | None = None,
+    ) -> None:
+        self._agent_db = db
+        self._agent_status_provider = status_provider
+        self._agent_diagnostic_handler = diagnostic_handler
 
     def _load_workspace_tokens(self) -> None:
         if not self._ws_links_file.is_file():
@@ -4641,6 +4982,13 @@ class DirectLinkStore:
         app = web.Application()
         app.router.add_get("/health", self._handle_health)
         app.router.add_get("/dl/{token}/{filename}", self._handle_download)
+        if bool(getattr(self.config, "agent_api_enabled", False)) and bool(
+            str(getattr(self.config, "agent_auth_secret", "") or "").strip()
+        ):
+            app.router.add_get("/agent/status", self._handle_agent_status)
+            app.router.add_get("/agent/incidents", self._handle_agent_incidents)
+            app.router.add_get("/agent/logs", self._handle_agent_logs)
+            app.router.add_post("/agent/diagnostics", self._handle_agent_diagnostics)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         host = str(getattr(self.config, "direct_link_host", "0.0.0.0") or "0.0.0.0")
@@ -4795,6 +5143,145 @@ class DirectLinkStore:
 
     async def _handle_health(self, _request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "port": self._resolved_port})
+
+    def _authorize_agent_request(self, request: web.Request) -> web.Response | None:
+        if not bool(getattr(self.config, "agent_api_enabled", False)):
+            return web.json_response({"error": "agent_api_disabled"}, status=403)
+        expected = str(getattr(self.config, "agent_auth_secret", "") or "").strip()
+        if not expected:
+            return web.json_response({"error": "agent_secret_unconfigured"}, status=403)
+
+        auth_hdr = (request.headers.get("Authorization") or "").strip()
+        token = ""
+        if auth_hdr.lower().startswith("bearer "):
+            token = auth_hdr[7:].strip()
+        elif request.headers.get("X-HydroCompress-Secret"):
+            token = request.headers.get("X-HydroCompress-Secret", "").strip()
+
+        if not token or not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        return None
+
+    async def _handle_agent_status(self, request: web.Request) -> web.Response:
+        denied = self._authorize_agent_request(request)
+        if denied is not None:
+            return denied
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "timestamp": int(time.time()),
+            "direct_link": self.status_summary(),
+        }
+        if self._agent_status_provider is not None:
+            with contextlib.suppress(Exception):
+                extra = self._agent_status_provider()
+                if isinstance(extra, dict):
+                    payload.update(extra)
+        return web.json_response(redact_structure(payload))
+
+    async def _handle_agent_incidents(self, request: web.Request) -> web.Response:
+        denied = self._authorize_agent_request(request)
+        if denied is not None:
+            return denied
+        try:
+            limit = max(1, min(100, int(request.query.get("limit", "20"))))
+        except ValueError:
+            limit = 20
+
+        incidents: list[dict[str, Any]] = []
+        diagnostics: list[dict[str, Any]] = []
+        if self._agent_db is not None and hasattr(self._agent_db, "list_agent_incidents"):
+            with contextlib.suppress(Exception):
+                recs = await self._agent_db.list_agent_incidents(limit=limit)
+                incidents = [
+                    {
+                        "incident_id": r.incident_id,
+                        "fingerprint": r.fingerprint,
+                        "severity": r.severity,
+                        "source": r.source,
+                        "module": r.module,
+                        "exception_type": r.exception_type,
+                        "exit_code": r.exit_code,
+                        "summary": r.summary,
+                        "traceback": r.traceback_text,
+                        "sent_status": r.sent_status,
+                        "repeat_count": r.repeat_count,
+                        "created_at": r.created_at,
+                    }
+                    for r in recs
+                ]
+        if self._agent_db is not None and hasattr(self._agent_db, "list_agent_diagnostics"):
+            with contextlib.suppress(Exception):
+                d_recs = await self._agent_db.list_agent_diagnostics(limit=min(limit, 30))
+                diagnostics = [
+                    {
+                        "diagnostic_id": d.diagnostic_id,
+                        "incident_id": d.incident_id,
+                        "agent_name": d.agent_name,
+                        "severity": d.severity,
+                        "affected_module": d.affected_module,
+                        "summary": d.summary,
+                        "root_cause": d.root_cause,
+                        "recommended_fix": d.recommended_fix,
+                        "confidence": d.confidence,
+                        "created_at": d.created_at,
+                    }
+                    for d in d_recs
+                ]
+        if not incidents:
+            data_dir = Path(getattr(self.config, "data_dir", Path(".")))
+            incidents = read_recent_incidents_from_file(data_dir / "incidents.log", limit=limit)
+        return web.json_response(
+            redact_structure({"incidents": incidents, "diagnostics": diagnostics})
+        )
+
+    async def _handle_agent_logs(self, request: web.Request) -> web.Response:
+        denied = self._authorize_agent_request(request)
+        if denied is not None:
+            return denied
+        try:
+            lines = max(5, min(200, int(request.query.get("lines", "60"))))
+        except ValueError:
+            lines = 60
+        errors_only = request.query.get("errors_only", "").strip().lower() in {"1", "true", "yes"}
+        data_dir = Path(getattr(self.config, "data_dir", Path(".")))
+        source_name = request.query.get("file", "bot").strip().lower()
+        target_log = data_dir / ("incidents.log" if source_name == "incidents" else "bot.log")
+        tail_text = read_redacted_log_tail(target_log, lines=lines, errors_only=errors_only)
+        return web.json_response(
+            {
+                "file": target_log.name,
+                "errors_only": errors_only,
+                "lines_requested": lines,
+                "content": redact_secrets(tail_text),
+            }
+        )
+
+    async def _handle_agent_diagnostics(self, request: web.Request) -> web.Response:
+        denied = self._authorize_agent_request(request)
+        if denied is not None:
+            return denied
+        try:
+            raw_bytes = await request.content.read(32 * 1024 + 1)
+        except Exception:
+            return web.json_response({"error": "invalid_body"}, status=400)
+        if len(raw_bytes) > 32 * 1024:
+            return web.json_response({"error": "payload_too_large"}, status=413)
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+        except Exception:
+            return web.json_response({"error": "invalid_json"}, status=400)
+        if self._agent_diagnostic_handler is None:
+            return web.json_response({"error": "diagnostic_handler_unavailable"}, status=503)
+        ok, diag, err_msg = await self._agent_diagnostic_handler(payload)
+        if not ok:
+            return web.json_response({"error": "invalid_diagnostic", "detail": err_msg}, status=400)
+        return web.json_response(
+            {
+                "status": "accepted",
+                "diagnostic_id": diag.get("diagnostic_id", ""),
+                "incident_id": diag.get("incident_id", ""),
+            }
+        )
 
     async def _handle_download(self, request: web.Request) -> web.StreamResponse:
         token = (request.match_info.get("token") or "").strip()

@@ -593,6 +593,13 @@ async def download_via_browser_click(
             with contextlib.suppress(Exception):
                 await page.goto(page_url, wait_until="domcontentloaded", timeout=35_000)
 
+            if "transfer.it" in page_url.lower():
+                with contextlib.suppress(Exception):
+                    await page.wait_for_selector(
+                        ".js-download-all, .js-download, .js-download-btn, .js-download-t-file",
+                        timeout=6000,
+                    )
+
             # Esperar resolución Cloudflare "Just a moment" si aparece
             for _cf_wait in range(8):
                 if cancel_event and cancel_event.is_set():
@@ -609,6 +616,9 @@ async def download_via_browser_click(
                     or "invalid or deleted file" in body_low
                     or "file not found" in body_low
                     or "archivo no encontrado" in body_low
+                    or "transfer expired" in body_low
+                    or "this transfer has expired" in body_low
+                    or "no longer available" in body_low
                 ):
                     raise GofileBrowserError("El archivo fue eliminado o ya no está disponible en el servidor (404).")
                 if "just a moment" not in body_low and "checking your browser" not in body_low:
@@ -661,6 +671,10 @@ async def download_via_browser_click(
 
             if saved_path is None:
                 selectors = [
+                    ".js-download-all",
+                    ".js-download",
+                    ".js-download-btn",
+                    ".js-download-t-file",
                     "a.btn-free",
                     "a#downloadButton",
                     "a[href*='download.megaup.net']",

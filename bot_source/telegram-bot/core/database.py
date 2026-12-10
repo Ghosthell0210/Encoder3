@@ -149,6 +149,38 @@ class ProcessedHistoryRecord:
     created_at: int
 
 
+@dataclass(slots=True)
+class AgentIncidentRecord:
+    incident_id: str
+    fingerprint: str
+    severity: str
+    source: str
+    module: str
+    exception_type: str
+    exit_code: int | None
+    summary: str
+    traceback_text: str
+    context_json: str
+    sent_status: str
+    repeat_count: int
+    created_at: int
+
+
+@dataclass(slots=True)
+class AgentDiagnosticRecord:
+    diagnostic_id: str
+    incident_id: str
+    agent_name: str
+    severity: str
+    affected_module: str
+    summary: str
+    root_cause: str
+    recommended_fix: str
+    verification_steps: str
+    confidence: float
+    created_at: int
+
+
 class Database:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -266,6 +298,42 @@ class Database:
 
             CREATE INDEX IF NOT EXISTS idx_queue_jobs_status
                 ON queue_jobs(status, created_at);
+
+            CREATE TABLE IF NOT EXISTS agent_incidents (
+                incident_id TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL DEFAULT '',
+                severity TEXT NOT NULL DEFAULT 'error',
+                source TEXT NOT NULL DEFAULT 'bot',
+                module TEXT NOT NULL DEFAULT '',
+                exception_type TEXT NOT NULL DEFAULT '',
+                exit_code INTEGER,
+                summary TEXT NOT NULL DEFAULT '',
+                traceback_text TEXT NOT NULL DEFAULT '',
+                context_json TEXT NOT NULL DEFAULT '{}',
+                sent_status TEXT NOT NULL DEFAULT 'local_only',
+                repeat_count INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_agent_incidents_created
+                ON agent_incidents(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS agent_diagnostics (
+                diagnostic_id TEXT PRIMARY KEY,
+                incident_id TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT 'external-agent',
+                severity TEXT NOT NULL DEFAULT 'medium',
+                affected_module TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                root_cause TEXT NOT NULL DEFAULT '',
+                recommended_fix TEXT NOT NULL DEFAULT '',
+                verification_steps TEXT NOT NULL DEFAULT '',
+                confidence REAL NOT NULL DEFAULT 0.0,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_agent_diagnostics_created
+                ON agent_diagnostics(created_at DESC);
             """
         )
 
@@ -1051,4 +1119,197 @@ class Database:
         cursor = await self.conn.execute("DELETE FROM queue_jobs;")
         await self._conn.commit()
         return cursor.rowcount
+
+    async def record_agent_incident(self, incident: dict[str, Any]) -> None:
+        inc_id = str(incident.get("incident_id") or "").strip()[:64]
+        if not inc_id:
+            return
+        ctx = incident.get("context")
+        ctx_json = ctx if isinstance(ctx, str) else json.dumps(ctx or {}, ensure_ascii=False)
+        exit_raw = incident.get("exit_code")
+        exit_val = int(exit_raw) if isinstance(exit_raw, int) else None
+        created_at = int(incident.get("timestamp") or time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO agent_incidents (
+                incident_id, fingerprint, severity, source, module,
+                exception_type, exit_code, summary, traceback_text,
+                context_json, sent_status, repeat_count, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(incident_id) DO UPDATE SET
+                sent_status = excluded.sent_status,
+                repeat_count = MAX(agent_incidents.repeat_count, excluded.repeat_count);
+            """,
+            (
+                inc_id,
+                str(incident.get("fingerprint") or "")[:32],
+                str(incident.get("severity") or "error")[:20],
+                str(incident.get("source") or "bot")[:40],
+                str(incident.get("module") or "")[:120],
+                str(incident.get("exception_type") or "")[:80],
+                exit_val,
+                str(incident.get("summary") or "")[:800],
+                str(incident.get("traceback") or incident.get("traceback_text") or "")[:4000],
+                ctx_json[:4000],
+                str(incident.get("sent_status") or "local_only")[:32],
+                max(1, int(incident.get("repeat_count") or 1)),
+                created_at,
+            ),
+        )
+        await self.conn.execute(
+            """
+            DELETE FROM agent_incidents
+            WHERE incident_id NOT IN (
+                SELECT incident_id FROM agent_incidents ORDER BY created_at DESC LIMIT 200
+            );
+            """
+        )
+        await self._conn.commit()
+
+    async def list_agent_incidents(self, limit: int = 20) -> list[AgentIncidentRecord]:
+        cap = max(1, min(100, int(limit)))
+        async with self.conn.execute(
+            """
+            SELECT incident_id, fingerprint, severity, source, module,
+                   exception_type, exit_code, summary, traceback_text,
+                   context_json, sent_status, repeat_count, created_at
+            FROM agent_incidents
+            ORDER BY created_at DESC
+            LIMIT ?;
+            """,
+            (cap,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            AgentIncidentRecord(
+                incident_id=str(r["incident_id"]),
+                fingerprint=str(r["fingerprint"] or ""),
+                severity=str(r["severity"] or "error"),
+                source=str(r["source"] or "bot"),
+                module=str(r["module"] or ""),
+                exception_type=str(r["exception_type"] or ""),
+                exit_code=int(r["exit_code"]) if r["exit_code"] is not None else None,
+                summary=str(r["summary"] or ""),
+                traceback_text=str(r["traceback_text"] or ""),
+                context_json=str(r["context_json"] or "{}"),
+                sent_status=str(r["sent_status"] or "local_only"),
+                repeat_count=int(r["repeat_count"] or 1),
+                created_at=int(r["created_at"] or 0),
+            )
+            for r in rows
+        ]
+
+    async def get_agent_incident(self, incident_id: str) -> AgentIncidentRecord | None:
+        clean = (incident_id or "").strip()[:64]
+        if not clean:
+            return None
+        async with self.conn.execute(
+            """
+            SELECT incident_id, fingerprint, severity, source, module,
+                   exception_type, exit_code, summary, traceback_text,
+                   context_json, sent_status, repeat_count, created_at
+            FROM agent_incidents
+            WHERE incident_id = ?;
+            """,
+            (clean,),
+        ) as cursor:
+            r = await cursor.fetchone()
+        if not r:
+            return None
+        return AgentIncidentRecord(
+            incident_id=str(r["incident_id"]),
+            fingerprint=str(r["fingerprint"] or ""),
+            severity=str(r["severity"] or "error"),
+            source=str(r["source"] or "bot"),
+            module=str(r["module"] or ""),
+            exception_type=str(r["exception_type"] or ""),
+            exit_code=int(r["exit_code"]) if r["exit_code"] is not None else None,
+            summary=str(r["summary"] or ""),
+            traceback_text=str(r["traceback_text"] or ""),
+            context_json=str(r["context_json"] or "{}"),
+            sent_status=str(r["sent_status"] or "local_only"),
+            repeat_count=int(r["repeat_count"] or 1),
+            created_at=int(r["created_at"] or 0),
+        )
+
+    async def record_agent_diagnostic(self, diag: dict[str, Any]) -> None:
+        diag_id = str(diag.get("diagnostic_id") or "").strip()[:64]
+        if not diag_id:
+            return
+        created_at = int(diag.get("received_at") or diag.get("created_at") or time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO agent_diagnostics (
+                diagnostic_id, incident_id, agent_name, severity,
+                affected_module, summary, root_cause, recommended_fix,
+                verification_steps, confidence, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(diagnostic_id) DO UPDATE SET
+                root_cause = excluded.root_cause,
+                recommended_fix = excluded.recommended_fix,
+                verification_steps = excluded.verification_steps;
+            """,
+            (
+                diag_id,
+                str(diag.get("incident_id") or "")[:64],
+                str(diag.get("agent_name") or "external-agent")[:64],
+                str(diag.get("severity") or "medium")[:20],
+                str(diag.get("affected_module") or "")[:128],
+                str(diag.get("summary") or "")[:600],
+                str(diag.get("root_cause") or "")[:1500],
+                str(diag.get("recommended_fix") or "")[:2000],
+                str(diag.get("verification_steps") or "")[:1200],
+                float(diag.get("confidence") or 0.0),
+                created_at,
+            ),
+        )
+        await self.conn.execute(
+            """
+            DELETE FROM agent_diagnostics
+            WHERE diagnostic_id NOT IN (
+                SELECT diagnostic_id FROM agent_diagnostics ORDER BY created_at DESC LIMIT 200
+            );
+            """
+        )
+        await self._conn.commit()
+
+    async def list_agent_diagnostics(
+        self,
+        limit: int = 20,
+        incident_id: str = "",
+    ) -> list[AgentDiagnosticRecord]:
+        cap = max(1, min(100, int(limit)))
+        clean_inc = (incident_id or "").strip()[:64]
+        if clean_inc:
+            query = (
+                "SELECT diagnostic_id, incident_id, agent_name, severity, affected_module, "
+                "summary, root_cause, recommended_fix, verification_steps, confidence, created_at "
+                "FROM agent_diagnostics WHERE incident_id = ? ORDER BY created_at DESC LIMIT ?;"
+            )
+            params: tuple[Any, ...] = (clean_inc, cap)
+        else:
+            query = (
+                "SELECT diagnostic_id, incident_id, agent_name, severity, affected_module, "
+                "summary, root_cause, recommended_fix, verification_steps, confidence, created_at "
+                "FROM agent_diagnostics ORDER BY created_at DESC LIMIT ?;"
+            )
+            params = (cap,)
+        async with self.conn.execute(query, params) as cursor:
+            rows = await cursor.fetchall()
+        return [
+            AgentDiagnosticRecord(
+                diagnostic_id=str(r["diagnostic_id"]),
+                incident_id=str(r["incident_id"] or ""),
+                agent_name=str(r["agent_name"] or "external-agent"),
+                severity=str(r["severity"] or "medium"),
+                affected_module=str(r["affected_module"] or ""),
+                summary=str(r["summary"] or ""),
+                root_cause=str(r["root_cause"] or ""),
+                recommended_fix=str(r["recommended_fix"] or ""),
+                verification_steps=str(r["verification_steps"] or ""),
+                confidence=float(r["confidence"] or 0.0),
+                created_at=int(r["created_at"] or 0),
+            )
+            for r in rows
+        ]
 

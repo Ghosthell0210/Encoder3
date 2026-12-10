@@ -74,6 +74,25 @@ except ImportError:
         return False
     def parse_animeyt_url(url: str) -> tuple[str, str]:  # type: ignore
         return "", ""
+
+try:
+    from core.animeflv import (
+        AnimeFLVSearchResult,
+        build_animeflv_series_catalog,
+        fetch_animeflv_post,
+        is_animeflv_url,
+        parse_animeflv_url,
+        search_animeflv,
+    )
+except ImportError:
+    AnimeFLVSearchResult = Any  # type: ignore
+    build_animeflv_series_catalog = None  # type: ignore
+    fetch_animeflv_post = None  # type: ignore
+    search_animeflv = None  # type: ignore
+    def is_animeflv_url(url: str) -> bool:  # type: ignore
+        return False
+    def parse_animeflv_url(url: str) -> tuple[str, str]:  # type: ignore
+        return "", ""
 from core.database import Database, make_canonical_item_key
 from core.error_classify import HostLinkError
 from core.ffmpeg_engine import CompressionOptions
@@ -248,8 +267,8 @@ def register_user_handlers(
             f"`{DIVIDER}`\n"
             "• Envía un **video** → Panel de compresión (H.265 / AV1 / H.264 / 2-Pass / Sample)\n"
             "• Envía un **enlace o magnet** → Elegir resolución, idioma de audio, comprimir o Leech\n"
-            "• `/buscar <nombre>` → Buscador unificado **CompucaliTV + AnimeYT**\n"
-            "• `/anime <nombre>` → Buscar directo en **AnimeYT**\n"
+            "• `/buscar <nombre>` → Buscador unificado **CompucaliTV + AnimeYT + AnimeFLV + Donghuas**\n"
+            "• `/anime <nombre>` → Buscar directo en **AnimeYT y AnimeFLV**\n"
             "• Envía el **enlace de una serie/donghua** → Temporadas, capítulos y botón 🔔 Seguir estrenos\n"
             "• `/leech <url>` → Descargar enlace directo sin recomprimir\n"
             "• `/unzip <ruta|url> [clave]` o `/extract` → Descomprimir `.zip/.rar/.7z` (multiparte y contraseña)\n"
@@ -1559,6 +1578,7 @@ def register_user_handlers(
             (is_likely_series_url(url) or is_compucalitv_series_url(url))
             and not is_torrent_url(url)
             and not is_animeyt_url(url)
+            and not is_animeflv_url(url)
             and not is_non_video_file("", url)
         )
         if wait_msg is None:
@@ -1745,6 +1765,70 @@ def register_user_handlers(
                     )
                     return
 
+        if is_animeflv_url(url) and fetch_animeflv_post is not None:
+            with contextlib.suppress(Exception):
+                afv_post = await fetch_animeflv_post(url)
+                if afv_post is not None:
+                    if not meta_hint.get("poster_url") and getattr(afv_post, "poster_url", ""):
+                        meta_hint["poster_url"] = afv_post.poster_url
+                    if not meta_hint.get("overview") and getattr(afv_post, "overview", ""):
+                        meta_hint["overview"] = afv_post.overview
+                    if not meta_hint.get("year") and getattr(afv_post, "year", ""):
+                        meta_hint["year"] = afv_post.year
+                    if not meta_hint.get("rating") and getattr(afv_post, "rating", ""):
+                        meta_hint["rating"] = afv_post.rating
+                    if not meta_hint.get("genres") and getattr(afv_post, "genres", None):
+                        meta_hint["genres"] = list(afv_post.genres)
+                    if not meta_hint.get("languages") and getattr(afv_post, "audio_options", None):
+                        meta_hint["languages"] = [lbl for _, lbl in afv_post.audio_options if lbl]
+                    if not meta_hint.get("parent_series_url") and getattr(afv_post, "parent_series_url", ""):
+                        meta_hint["parent_series_url"] = afv_post.parent_series_url
+                    meta_hint.setdefault("source_site", "animeflv")
+                if (
+                    afv_post is not None
+                    and afv_post.episodes
+                    and not afv_post.player_sources
+                    and not afv_post.downloads
+                    and build_animeflv_series_catalog is not None
+                ):
+                    afv_catalog = build_animeflv_series_catalog(afv_post)
+                    if afv_catalog and afv_catalog.seasons:
+                        await _present_series_catalog(
+                            wait,
+                            user_id,
+                            user_label,
+                            chat_id,
+                            opts,
+                            afv_catalog,
+                            source_url=url,
+                            poster_url=str(meta_hint.get("poster_url") or ""),
+                            overview=str(meta_hint.get("overview") or ""),
+                            year=str(meta_hint.get("year") or ""),
+                            rating=str(meta_hint.get("rating") or ""),
+                            source_site="animeflv",
+                            genres=list(meta_hint.get("genres") or []),
+                            languages=list(meta_hint.get("languages") or []),
+                            anchor_msg=anchor_msg,
+                        )
+                        return
+
+                if (
+                    afv_post is not None
+                    and afv_post.post_type == "anime"
+                    and not afv_post.episodes
+                    and not afv_post.player_sources
+                    and not afv_post.downloads
+                ):
+                    await safe_edit_panel(
+                        wait,
+                        f"📺 **Anime sin capítulos ni enlaces en AnimeFLV**\n"
+                        f"`{DIVIDER}`\n"
+                        f"├ **Título:** `{safe_code(afv_post.title, 56, fallback='Anime')}`\n"
+                        f"├ **Estado:** `AnimeFLV aún no tiene episodios publicados para esta ficha.`\n"
+                        f"└ Prueba buscarla en **AnimeYT** (`/anime`) o inténtalo más tarde.",
+                    )
+                    return
+
         try:
             probe: UrlProbeResult = await probe_url_info(url, config.bin_dir)
         except HostLinkError as exc:
@@ -1781,8 +1865,10 @@ def register_user_handlers(
             and not probe.rescued_by_playwright
             and not is_torrent_url(url)
         ):
-            if not likely_series and not (
-                is_animeyt_url(url) and parse_animeyt_url(url)[0] in {"anime", "episodio", "capitulo"}
+            if (
+                not likely_series
+                and not (is_animeyt_url(url) and parse_animeyt_url(url)[0] in {"anime", "episodio", "capitulo"})
+                and not (is_animeflv_url(url) and parse_animeflv_url(url)[0] == "ver")
             ):
                 with contextlib.suppress(Exception):
                     catalog = await extract_series_catalog(url, bin_dir=config.bin_dir)
@@ -1838,7 +1924,11 @@ def register_user_handlers(
             with contextlib.suppress(Exception):
                 resolved_srv_cands = list_compucalitv_server_candidates(resolved_ccv_post)
 
-        parent_series_url = str(getattr(resolved_ccv_post, "series_url", "") or "").strip() if resolved_ccv_post else ""
+        parent_series_url = str(
+            (getattr(resolved_ccv_post, "series_url", "") if resolved_ccv_post else "")
+            or meta_hint.get("parent_series_url")
+            or ""
+        ).strip()
         pending_urls[job_id] = {
             "user_id": user_id,
             "user_label": user_label,
@@ -1919,13 +2009,14 @@ def register_user_handlers(
         show_ficha = (
             is_compucalitv_url(url)
             or is_animeyt_url(url)
+            or is_animeflv_url(url)
             or bool(genres_val or langs_val or servers_val or (poster_val and overview_val))
         )
         if show_ficha:
             url_l = url.lower()
             pt_ficha = (
                 "animes"
-                if is_animeyt_url(url) or "/anime" in url_l
+                if is_animeyt_url(url) or is_animeflv_url(url) or "/anime" in url_l
                 else ("episodes" if "/episodio" in url_l else ("tvshows" if "/series/" in url_l else "movies"))
             )
             ficha_post = SimpleNamespace(
@@ -2059,6 +2150,7 @@ def register_user_handlers(
             "all": "Todo (Cine, Anime y Donghuas)",
             "compucalitv": "CompucaliTV",
             "animeyt": "AnimeYT",
+            "animeflv": "AnimeFLV",
             "donghuas": "Donghuas (3 webs)",
             "seriesdonghua": "SeriesDonghua",
             "donghualife": "DonghuaLife",
@@ -2088,13 +2180,13 @@ def register_user_handlers(
             return
         wait = await safe_reply_text(
             message,
-            f"🔎 **Buscando `{safe_code(clean_q, 48)}` en CompucaliTV, AnimeYT y 3 webs de Donghua...**",
+            f"🔎 **Buscando `{safe_code(clean_q, 48)}` en CompucaliTV, AnimeYT, AnimeFLV y Donghuas...**",
         )
         items = await search_unified(clean_q, source="all", limit=30)
         if not items:
             await safe_edit_text(
                 wait,
-                f"❌ No encontré resultados para `{safe_code(clean_q, 48)}` en CompucaliTV, AnimeYT ni las webs de Donghua.\n"
+                f"❌ No encontré resultados para `{safe_code(clean_q, 48)}` en CompucaliTV, AnimeYT, AnimeFLV ni Donghuas.\n"
                 "Prueba con una palabra clave más corta o el título original.",
             )
             return
@@ -2128,7 +2220,7 @@ def register_user_handlers(
             awaiting_search_users.add(message.from_user.id)
             await safe_reply_text(
                 message,
-                "🔎 **Buscador Unificado (CompucaliTV + AnimeYT + 3 webs de Donghua)**\n"
+                "🔎 **Buscador Unificado (CompucaliTV + AnimeYT + AnimeFLV + Donghuas)**\n"
                 f"`{DIVIDER}`\n"
                 "Envíame ahora el **nombre de la película, serie, anime o donghua** que quieres buscar "
                 "(o usa `/buscar nombre`, `/cancel` para cancelar).",
@@ -2139,24 +2231,37 @@ def register_user_handlers(
 
     def _format_anime_search_summary(
         query_text: str,
-        results: list[AnimeYTSearchResult],
+        results: list[Any],
         page: int = 0,
         per_page: int = 6,
+        active_source: str = "all",
     ) -> str:
-        total = len(results)
+        if active_source in {"animeyt", "animeflv"}:
+            filtered = [r for r in results if getattr(r, "source_site", "animeyt") == active_source]
+        else:
+            filtered = list(results)
+        total = len(filtered)
         total_pages = max(1, (total + per_page - 1) // per_page)
         safe_page = max(0, min(page, total_pages - 1))
         start = safe_page * per_page
-        page_items = results[start : start + per_page]
+        page_items = filtered[start : start + per_page]
+        src_lbl = {
+            "all": "AnimeYT + AnimeFLV",
+            "animeyt": "AnimeYT",
+            "animeflv": "AnimeFLV",
+        }.get(active_source, "AnimeYT + AnimeFLV")
         lines = [
-            f"🌸 **Buscador AnimeYT**",
+            "🌸 **Buscador Anime**",
             f"`{DIVIDER}`",
             f"├ **Consulta:** `{safe_code(query_text, 48)}`",
-            f"├ **Resultados:** `{total}`",
+            f"├ **Fuente:** `{src_lbl}` · **Resultados:** `{total}`",
             "└ **Selecciona un anime para ver episodios y descargar:**",
         ]
         for idx, item in enumerate(page_items, start=start + 1):
-            meta_parts: list[str] = []
+            src = getattr(item, "source_site", "animeyt")
+            badge = getattr(item, "site_badge", "") or ("🍥" if src == "animeflv" else "🌸")
+            site_name = getattr(item, "site_label", "") or ("AnimeFLV" if src == "animeflv" else "AnimeYT")
+            meta_parts: list[str] = [site_name]
             if getattr(item, "post_type", "") == "pelicula":
                 meta_parts.append("Película")
             elif getattr(item, "post_type", "") == "tv":
@@ -2164,21 +2269,69 @@ def register_user_handlers(
             if getattr(item, "year", ""):
                 meta_parts.append(str(item.year))
             meta_s = f" ({' · '.join(meta_parts)})" if meta_parts else ""
-            lines.append(f"`{idx}.` `{safe_code(item.title, 52)}`{meta_s}")
+            lines.append(f"`{idx}.` {badge} `{safe_code(item.title, 48)}`{meta_s}")
         return "\n".join(lines)
 
     async def _run_anime_search(message: Message, query_text: str) -> None:
         assert message.from_user is not None
         clean_q = " ".join(query_text.split()).strip()
         if len(clean_q) < 2:
-            await safe_reply_text(message, "⚠️ Escribe al menos 2 caracteres para buscar en AnimeYT.")
+            await safe_reply_text(message, "⚠️ Escribe al menos 2 caracteres para buscar en AnimeYT / AnimeFLV.")
             return
-        wait = await safe_reply_text(message, f"🌸 **Buscando `{safe_code(clean_q, 48)}` en AnimeYT...**")
-        results = await search_animeyt(clean_q, limit=18)
+        wait = await safe_reply_text(message, f"🌸 **Buscando `{safe_code(clean_q, 48)}` en AnimeYT y AnimeFLV...**")
+        ayt_task = search_animeyt(clean_q, limit=14) if search_animeyt is not None else asyncio.sleep(0, result=[])
+        afv_task = search_animeflv(clean_q, limit=14) if search_animeflv is not None else asyncio.sleep(0, result=[])
+        ayt_res, afv_res = await asyncio.gather(ayt_task, afv_task, return_exceptions=True)
+
+        ayt_list: list[UnifiedSearchItem] = []
+        if isinstance(ayt_res, list):
+            for r in ayt_res:
+                ayt_list.append(
+                    UnifiedSearchItem(
+                        source_site="animeyt",
+                        item_id=f"yt_{r.post_id}",
+                        title=r.title,
+                        url=r.url,
+                        post_type=r.post_type or "animes",
+                        year=getattr(r, "year", ""),
+                        rating=getattr(r, "rating", ""),
+                        overview=getattr(r, "overview", ""),
+                        poster_url=getattr(r, "poster_url", ""),
+                    )
+                )
+        afv_list: list[UnifiedSearchItem] = []
+        if isinstance(afv_res, list):
+            for r in afv_res:
+                afv_list.append(
+                    UnifiedSearchItem(
+                        source_site="animeflv",
+                        item_id=f"af_{r.post_id}",
+                        title=r.title,
+                        url=r.url,
+                        post_type=r.post_type or "animes",
+                        year=getattr(r, "year", ""),
+                        rating=getattr(r, "rating", ""),
+                        overview=getattr(r, "overview", ""),
+                        poster_url=getattr(r, "poster_url", ""),
+                    )
+                )
+
+        # Intercalar AnimeYT y AnimeFLV para mostrar ambas fuentes arriba
+        results: list[UnifiedSearchItem] = []
+        seen_urls: set[str] = set()
+        for i in range(max(len(ayt_list), len(afv_list))):
+            for bucket in (ayt_list, afv_list):
+                if i < len(bucket):
+                    cand = bucket[i]
+                    nu = cand.url.rstrip("/").lower()
+                    if nu not in seen_urls:
+                        seen_urls.add(nu)
+                        results.append(cand)
+
         if not results:
             await safe_edit_text(
                 wait,
-                f"❌ No encontré resultados en AnimeYT para `{safe_code(clean_q, 48)}`.\n"
+                f"❌ No encontré resultados en AnimeYT ni AnimeFLV para `{safe_code(clean_q, 48)}`.\n"
                 "Prueba con otra palabra clave o el título original.",
             )
             return
@@ -2192,16 +2345,19 @@ def register_user_handlers(
             "chat_id": message.chat.id,
             "query": clean_q,
             "results": results,
+            "source": "all",
             "page": 0,
         }
         await safe_edit_text(
             wait,
-            _format_anime_search_summary(clean_q, results, page=0),
-            reply_markup=build_animeyt_search_keyboard(search_id, results, page=0),
+            _format_anime_search_summary(clean_q, results, page=0, active_source="all"),
+            reply_markup=build_animeyt_search_keyboard(
+                search_id, results, page=0, active_source="all", show_source_filters=True
+            ),
             disable_web_page_preview=True,
         )
 
-    @app.on_message(filters.command(["anime", "animet", "animeyt"]))
+    @app.on_message(filters.command(["anime", "animet", "animeyt", "animeflv"]))
     async def cmd_anime(_client: Client, message: Message) -> None:
         if not await _authorized(message):
             return
@@ -2211,7 +2367,7 @@ def register_user_handlers(
             awaiting_anime_search_users.add(message.from_user.id)
             await safe_reply_text(
                 message,
-                "🌸 **Buscador AnimeYT**\n"
+                "🌸 **Buscador Anime (AnimeYT + AnimeFLV)**\n"
                 f"`{DIVIDER}`\n"
                 "Envíame ahora el **nombre del anime** que quieres buscar "
                 "(o usa `/anime nombre`, `/cancel` para cancelar).",
@@ -2225,12 +2381,12 @@ def register_user_handlers(
         & ~filters.command(
             [
                 "start", "help", "id", "stats", "queue", "auto", "canal", "canales", "seguir",
-                "buscar", "search", "compucali", "pelicula", "anime", "animet", "animeyt",
+                "buscar", "search", "compucali", "pelicula", "anime", "animet", "animeyt", "animeflv",
                 "estrenos", "novedades", "ranking", "top",
                 "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
                 "ls", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
-                "audit", "users", "adduser", "deluser", "purge", "cancelall",
-                "login", "cancellogin", "logout", "setdump", "restart", "reiniciar", "proxy",
+                "audit", "incidentes", "incidents", "users", "adduser", "deluser", "purge", "cancelall",
+                "seturl", "login", "cancellogin", "logout", "setdump", "restart", "reiniciar", "proxy",
             ]
         )
     )
@@ -2536,14 +2692,28 @@ def register_user_handlers(
             await safe_edit_text(query.message, "❌ Búsqueda cerrada.")
             await query.answer()
             return
-        results: list[AnimeYTSearchResult] = ctx["results"]
+        results: list[Any] = ctx["results"]
+        cur_src = str(ctx.get("source") or "all")
+        if action == "flt" and len(parts) > 3:
+            ctx["source"] = parts[3]
+            ctx["page"] = 0
+            await safe_edit_text(
+                query.message,
+                _format_anime_search_summary(ctx["query"], results, page=0, active_source=ctx["source"]),
+                reply_markup=build_animeyt_search_keyboard(
+                    search_id, results, page=0, active_source=ctx["source"], show_source_filters=True
+                ),
+                disable_web_page_preview=True,
+            )
+            await query.answer()
+            return
         if action == "pg" and len(parts) > 3 and parts[3].isdigit():
             ctx["page"] = int(parts[3])
             await safe_edit_text(
                 query.message,
-                _format_anime_search_summary(ctx["query"], results, page=ctx["page"]),
+                _format_anime_search_summary(ctx["query"], results, page=ctx["page"], active_source=cur_src),
                 reply_markup=build_animeyt_search_keyboard(
-                    search_id, results, page=ctx["page"]
+                    search_id, results, page=ctx["page"], active_source=cur_src, show_source_filters=True
                 ),
                 disable_web_page_preview=True,
             )
@@ -2551,7 +2721,16 @@ def register_user_handlers(
             return
         if action == "pick" and len(parts) > 3:
             pid = parts[3]
-            chosen = next((r for r in results if r.post_id == pid or r.slug == pid), None)
+            chosen = next(
+                (
+                    r
+                    for r in results
+                    if getattr(r, "item_id", "") == pid
+                    or getattr(r, "post_id", "") == pid
+                    or getattr(r, "slug", "") == pid
+                ),
+                None,
+            )
             if chosen is None:
                 await query.answer("Resultado no encontrado.", show_alert=True)
                 return
@@ -2566,6 +2745,13 @@ def register_user_handlers(
                 ctx["chat_id"],
                 opts,
                 wait_msg=query.message,
+                hint_meta={
+                    "poster_url": getattr(chosen, "poster_url", ""),
+                    "overview": getattr(chosen, "overview", ""),
+                    "year": getattr(chosen, "year", ""),
+                    "rating": getattr(chosen, "rating", ""),
+                    "source_site": getattr(chosen, "source_site", ""),
+                },
             )
             return
 
@@ -2579,9 +2765,9 @@ def register_user_handlers(
             awaiting_search_users.add(query.from_user.id)
             await safe_reply_text(
                 query.message,
-                "🔎 **Buscador Unificado (CompucaliTV + AnimeYT)**\n"
+                "🔎 **Buscador Unificado (CompucaliTV + AnimeYT + AnimeFLV + Donghuas)**\n"
                 f"`{DIVIDER}`\n"
-                "Envíame ahora el **nombre de la película, serie o anime** que quieres buscar "
+                "Envíame ahora el **nombre de la película, serie, anime o donghua** que quieres buscar "
                 "(o usa `/buscar nombre`, `/cancel` para cancelar).",
             )
             await query.answer("Escribe el nombre a buscar.")
@@ -2590,7 +2776,7 @@ def register_user_handlers(
             awaiting_anime_search_users.add(query.from_user.id)
             await safe_reply_text(
                 query.message,
-                "🌸 **Buscador AnimeYT**\n"
+                "🌸 **Buscador Anime (AnimeYT + AnimeFLV)**\n"
                 f"`{DIVIDER}`\n"
                 "Envíame ahora el **nombre del anime** que quieres buscar "
                 "(o usa `/anime nombre`, `/cancel` para cancelar).",
@@ -2892,7 +3078,7 @@ def register_user_handlers(
                 job_opts.preferred_audio_lang = selected_alang
             direct_vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v"}
             safe_ext = Path(safe_title).suffix.lower()
-            is_curated_site = str(ctx_obj.get("extractor_key") or "").lower() in {"compucalitv", "animeyt"}
+            is_curated_site = str(ctx_obj.get("extractor_key") or "").lower() in {"compucalitv", "animeyt", "animeflv"}
             preserve_name = is_non_video or is_curated_site
             if is_non_video:
                 max_h = None
@@ -3097,7 +3283,7 @@ def register_user_handlers(
             job_opts.preferred_audio_lang = selected_alang
         direct_vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v"}
         safe_ext = Path(safe_title).suffix.lower()
-        is_curated_site = str(ctx.get("extractor_key") or "").lower() in {"compucalitv", "animeyt"}
+        is_curated_site = str(ctx.get("extractor_key") or "").lower() in {"compucalitv", "animeyt", "animeflv"}
         preserve_name = is_non_video or is_curated_site
         if is_non_video:
             eff_h = None
@@ -3536,7 +3722,6 @@ def register_user_handlers(
                 "mediafire",
                 "mega",
                 "megaup",
-                "1fichier",
                 "buzzheavier",
                 "krakenfiles",
                 "transfer",

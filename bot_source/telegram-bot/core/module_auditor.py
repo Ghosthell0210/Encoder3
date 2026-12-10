@@ -132,8 +132,8 @@ async def pre_restart_validate(base_dir: Path) -> tuple[bool, list[str]]:
         "  'config', 'core.database', 'core.ffmpeg_bootstrap', 'core.ffmpeg_engine',\n"
         "  'core.media_probe', 'core.media_tools', 'core.archive_tools',\n"
         "  'core.host_extractors', 'core.torrent_downloader', 'core.web_sniffer',\n"
-        "  'core.unified_search', 'sites.registry', 'sites.compucalitv', 'sites.animeyt',\n"
-        "  'core.uploader', 'core.queue_manager', 'core.live_monitor',\n"
+        "  'core.unified_search', 'core.animeflv', 'sites.registry', 'sites.compucalitv', 'sites.animeyt', 'sites.animeflv',\n"
+        "  'core.incident_reporter', 'core.uploader', 'core.queue_manager', 'core.live_monitor',\n"
         "  'core.ui_helpers', 'core.user_session', 'core.module_auditor',\n"
         "  'core.self_healer', 'handlers.user_handlers', 'handlers.admin_handlers',\n"
         "  'supervisor', 'bot'\n"
@@ -346,7 +346,16 @@ class ModuleAuditor:
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ) as cur:
                 tables = {row[0] for row in await cur.fetchall()}
-            required = {"users", "settings", "stats", "watched_channels", "processed_history", "queue_jobs"}
+            required = {
+                "users",
+                "settings",
+                "stats",
+                "watched_channels",
+                "processed_history",
+                "queue_jobs",
+                "agent_incidents",
+                "agent_diagnostics",
+            }
             missing = sorted(required - tables)
             if missing:
                 return "fail", f"Faltan tablas: {', '.join(missing)}"

@@ -10,6 +10,8 @@ import sys
 import time
 from pathlib import Path
 
+from core.incident_reporter import IncidentReporter, redact_secrets
+
 RESTART_EXIT_CODE = 42
 STABLE_UPTIME_RESET_SEC = 120.0
 BASE_BACKOFF_SEC = 3.0
@@ -34,27 +36,78 @@ def _handle_stop_signal(signum: int, _frame: object) -> None:
             _active_child.terminate()
 
 
-def _read_last_error_tail() -> str:
+def _read_crash_context() -> tuple[str, str, str, str]:
+    """Extrae resumen, traceback reciente, módulo afectado y tipo de excepción desde bot.log."""
     if not _BOT_LOG.is_file():
-        return ""
+        return "", "", "supervisor", "ProcessCrash"
     try:
         lines = _BOT_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return ""
-    for line in reversed(lines[-40:]):
+        return "", "", "supervisor", "ProcessCrash"
+
+    window = lines[-80:]
+    summary = ""
+    module = "hydrocompress"
+    for line in reversed(window):
         if "| ERROR" in line or "| CRITICAL" in line or "Traceback" in line or "Error" in line:
-            return line.strip()[-320:]
-    return lines[-1].strip()[-320:] if lines else ""
+            summary = redact_secrets(line.strip())[-320:]
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) >= 3 and parts[2]:
+                module = parts[2][:80]
+            break
+    if not summary and window:
+        summary = redact_secrets(window[-1].strip())[-320:]
+
+    tb_start = -1
+    for idx in range(len(window) - 1, -1, -1):
+        if "Traceback (most recent call last):" in window[idx]:
+            tb_start = idx
+            break
+    if tb_start >= 0:
+        tb_lines = window[tb_start:]
+    else:
+        tb_lines = window[-25:]
+    traceback_text = redact_secrets("\n".join(tb_lines))[-3600:]
+
+    exc_type = "ProcessCrash"
+    for line in reversed(tb_lines):
+        stripped = line.strip()
+        if ":" in stripped and not stripped.startswith(("File ", "20")):
+            cand = stripped.split(":", 1)[0].strip()
+            if cand and " " not in cand and len(cand) <= 64:
+                exc_type = cand
+                break
+
+    return summary, traceback_text, module, exc_type
 
 
-def _write_crash_marker(exit_code: int, downtime_sec: float, process_restarts: int, reason: str) -> None:
+def _read_last_error_tail() -> str:
+    summary, _tb, _mod, _exc = _read_crash_context()
+    return summary
+
+
+def _write_crash_marker(
+    exit_code: int,
+    downtime_sec: float,
+    process_restarts: int,
+    reason: str,
+    *,
+    incident_id: str = "",
+    traceback_text: str = "",
+    module: str = "",
+    exception_type: str = "",
+) -> None:
     try:
         _DATA_DIR.mkdir(parents=True, exist_ok=True)
         payload = {
             "exit_code": exit_code,
             "downtime_sec": round(downtime_sec, 2),
             "process_restarts": process_restarts,
-            "reason": reason,
+            "reason": redact_secrets(reason),
+            "incident_id": incident_id,
+            "module": module,
+            "exception_type": exception_type,
+            "traceback": redact_secrets(traceback_text)[-3600:],
             "recorded_at": time.time(),
         }
         _CRASH_MARKER.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -86,6 +139,7 @@ def run_supervisor() -> int:
         print(f"[Supervisor] No se encontró {bot_script}", file=sys.stderr, flush=True)
         return 1
 
+    reporter = IncidentReporter.from_env(data_dir=_DATA_DIR, base_dir=_BASE_DIR)
     env = os.environ.copy()
     env["HYDROCOMPRESS_SUPERVISED"] = "1"
 
@@ -113,16 +167,11 @@ def run_supervisor() -> int:
             consecutive_crashes = 0
             continue
 
-        reason = _read_last_error_tail() or f"El proceso terminó con código {exit_code}"
-        if uptime < 15.0 and _is_fatal_boot_error(reason):
-            print(
-                f"[Supervisor] Error fatal de configuración/credenciales detectado ({reason}). "
-                "Corrige el archivo .env y vuelve a iniciar el servidor.",
-                file=sys.stderr,
-                flush=True,
-            )
-            return exit_code or 1
+        reason, traceback_text, affected_module, exc_type = _read_crash_context()
+        if not reason:
+            reason = f"El proceso terminó con código {exit_code}"
 
+        is_fatal_boot = uptime < 15.0 and _is_fatal_boot_error(reason)
         if uptime >= STABLE_UPTIME_RESET_SEC:
             consecutive_crashes = 1
         else:
@@ -130,14 +179,47 @@ def run_supervisor() -> int:
 
         total_crash_restarts += 1
         delay = min(MAX_BACKOFF_SEC, BASE_BACKOFF_SEC * (2 ** max(0, consecutive_crashes - 1)))
+
+        incident = reporter.report_incident(
+            source="supervisor",
+            module=affected_module or "bot",
+            severity="critical",
+            exception_type=exc_type,
+            summary=reason,
+            traceback_text=traceback_text,
+            exit_code=exit_code,
+            extra_context={
+                "uptime_sec": round(uptime, 2),
+                "consecutive_crashes": consecutive_crashes,
+                "total_crash_restarts": total_crash_restarts,
+                "restart_delay_sec": delay if not is_fatal_boot else 0,
+                "fatal_boot_error": is_fatal_boot,
+            },
+        )
+        inc_id = str(incident.get("incident_id") or "")
+
+        if is_fatal_boot:
+            reporter.flush(timeout_sec=1.5)
+            print(
+                f"[Supervisor] Error fatal de configuración/credenciales detectado ({reason}) [incidente={inc_id}]. "
+                "Corrige el archivo .env y vuelve a iniciar el servidor.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return exit_code or 1
+
         _write_crash_marker(
             exit_code=exit_code,
             downtime_sec=delay,
             process_restarts=total_crash_restarts,
             reason=reason,
+            incident_id=inc_id,
+            traceback_text=traceback_text,
+            module=affected_module,
+            exception_type=exc_type,
         )
         print(
-            f"[Supervisor] Caída detectada (código={exit_code}, uptime={uptime:.1f}s). "
+            f"[Supervisor] Caída detectada (código={exit_code}, uptime={uptime:.1f}s, incidente={inc_id}). "
             f"Auto-reparando en {delay:.0f}s (reinicio #{total_crash_restarts})...",
             flush=True,
         )
@@ -151,3 +233,4 @@ def run_supervisor() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(run_supervisor())
+
