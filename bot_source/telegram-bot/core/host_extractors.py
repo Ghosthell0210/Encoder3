@@ -118,6 +118,10 @@ def identify_file_host(url: str) -> str | None:
         "mega.nz": "mega",
         "mega.co.nz": "mega",
         "transfer.it": "transfer",
+        "transfer.sh": "transfer",
+        "videoapp.zip": "videoapp",
+        "videoapp.to": "videoapp",
+        "videoapp.cc": "videoapp",
         "megaup.net": "megaup",
         "megaup.to": "megaup",
     }
@@ -883,13 +887,29 @@ async def _extract_transfer_it(url: str) -> ExtractedHostLink:
         re.IGNORECASE,
     )
     if not m:
-        m = re.search(r'(https?://[a-z0-9-]+\.transfer\.it/(?:dl|download|file)/[^"\s<>]+)', html, re.IGNORECASE)
+        m = re.search(r'(https?://[a-z0-9-]+\.(?:transfer\.it|transfer\.sh)/(?:dl|download|file)/[^"\s<>]+)', html, re.IGNORECASE)
     if m:
         direct = html_lib.unescape(m.group(1))
         if direct.rstrip("/") != final_url.rstrip("/"):
             fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "transfer_file"
             return ExtractedHostLink(host="transfer", direct_url=direct, filename=fname, headers={"Referer": final_url})
     raise BrowserDownloadRequiredError("Transfer.it requiere navegador Chromium para obtener el enlace de descarga.")
+
+
+async def _extract_videoapp(url: str) -> ExtractedHostLink:
+    status, html, _, final_url = await _http_get_text(url)
+    if status >= 400:
+        raise RuntimeError(f"VideoApp devolvió HTTP {status}.")
+    m_src = re.search(r'sources:\s*\[\s*\{\s*file:\s*["\'](https?://[^"\']+\.m3u8[^"\']*)["\']', html, re.IGNORECASE)
+    if not m_src:
+        m_src = re.search(r'["\'](https?://[^"\']+\.m3u8[^"\']*)["\']', html, re.IGNORECASE)
+    if not m_src:
+        m_src = re.search(r'src=["\'](https?://[^"\']+\.mp4[^"\']*)["\']', html, re.IGNORECASE)
+    if m_src:
+        direct = html_lib.unescape(m_src.group(1))
+        fname = unquote(urlparse(direct).path.rsplit("/", 1)[-1]) or "videoapp.mp4"
+        return ExtractedHostLink(host="videoapp", direct_url=direct, filename=fname, headers={"Referer": final_url})
+    raise BrowserDownloadRequiredError("VideoApp requiere navegador Chromium / sniffer para extraer el flujo.")
 
 
 async def _extract_megaup(url: str) -> ExtractedHostLink:
@@ -1176,6 +1196,8 @@ async def resolve_host_link(url: str) -> ExtractedHostLink | None:
             res = await _extract_1fichier(url)
         elif host == "transfer":
             res = await _extract_transfer_it(url)
+        elif host == "videoapp":
+            res = await _extract_videoapp(url)
         elif host == "megaup":
             res = await _extract_megaup(url)
         elif host == "bunkr":
