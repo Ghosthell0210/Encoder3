@@ -1421,9 +1421,11 @@ def rank_compucalitv_sources(
 
     for dl, _purls, _nparts in group_compucalitv_host_sources(post.downloads):
         u = dl.url.strip()
+        fhost = identify_file_host(u)
+        if fhost == "1fichier":
+            continue
         h_val = dl.height or 0
         hb, hs = _height_bucket_and_sort(h_val, max_height)
-        fhost = identify_file_host(u)
         prio = _HOST_PRIO_ORDER.get(fhost, 10) if fhost else 25
         low_u = u.lower()
         is_folder_link = 1 if ("/folder/" in low_u or "/dir/" in low_u) else 0

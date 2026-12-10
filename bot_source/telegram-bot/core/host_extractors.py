@@ -313,12 +313,12 @@ async def _http_post_form_text(
 async def _extract_mediafire(url: str) -> ExtractedHostLink:
     status, html, _, final_url = await _http_get_text(url)
     low = (html or "").lower()
+    if status in (404, 410):
+        raise HostLinkError("MediaFire: el archivo fue eliminado o no existe (HTTP 404).")
     if status in (403, 429, 503):
         raise BrowserDownloadRequiredError(
             f"MediaFire devolvió HTTP {status}; intentando descarga con Chromium."
         )
-    if status >= 400:
-        raise HostLinkError(f"MediaFire devolvió HTTP {status}.")
     if ("just a moment" in low and "cf-browser-verification" in low) or "enable javascript and cookies" in low:
         raise BrowserDownloadRequiredError(
             "MediaFire bloqueó la petición con desafío Cloudflare; intentando con Chromium."
