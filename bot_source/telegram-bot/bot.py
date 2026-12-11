@@ -101,10 +101,12 @@ from core.self_healer import RESTART_EXIT_CODE, SelfHealingSupervisor
 from core.uploader import DirectLinkStore
 from core.user_session import UserSessionManager
 from handlers.admin_handlers import register_admin_handlers
+from handlers.pcgames_handlers import register_pcgames_handlers
 from handlers.user_handlers import register_user_handlers
 from sites.animeflv import AnimeFLVHandler
 from sites.animeyt import AnimeYTHandler
 from sites.compucalitv import CompucaliTVHandler
+from sites.gamezfull_site import GamezfullHandler
 from sites.registry import register_site_handler
 from sites.seriesdonghua import SeriesDonghuaHandler
 from sites.xiansear import XiansearHandler
@@ -121,6 +123,7 @@ USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("buscar", "Buscar en CompucaliTV, AnimeYT, AnimeFLV y Donghuas"),
     BotCommand("anime", "Buscar anime en AnimeYT y AnimeFLV"),
     BotCommand("apk", "Buscar y descargar APKs (Uptodown y APKPure)"),
+    BotCommand("pcgames", "Buscar y descargar juegos de PC (Gamezfull)"),
     BotCommand("estrenos", "Ver estrenos de películas, series y animes"),
     BotCommand("ranking", "Ver ranking y tendencias de CompucaliTV"),
     BotCommand("help", "Guía de uso y lista de comandos"),
@@ -425,11 +428,13 @@ async def main() -> None:
         live_monitor=live_monitor,
         direct_store=direct_store,
     )
+    register_pcgames_handlers(app)
     register_site_handler(SeriesDonghuaHandler())
     register_site_handler(XiansearHandler())
     register_site_handler(CompucaliTVHandler())
     register_site_handler(AnimeYTHandler())
     register_site_handler(AnimeFLVHandler())
+    register_site_handler(GamezfullHandler())
 
     await direct_store.start()
     await app.start()
