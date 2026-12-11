@@ -210,8 +210,23 @@ _AUDIO_LABELS = {
 }
 
 
-async def _download_poster_thumb(poster_url: str, dest_path: Path) -> Path | None:
-    """Descarga una carátula remota y la normaliza a JPEG <=320px compatible con Telegram."""
+POSTER_THUMB_VF = (
+    "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease,"
+    "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=rgb24,format=yuvj420p"
+)
+POSTER_CARD_VF = (
+    "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease,"
+    "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=rgb24,format=yuvj420p"
+)
+
+
+async def _download_poster_thumb(
+    poster_url: str,
+    dest_path: Path,
+    *,
+    for_photo_card: bool = False,
+) -> Path | None:
+    """Descarga una carátula remota y la normaliza a JPEG <=320x320 (o HD si es tarjeta) en yuvj420p."""
     clean_u = (poster_url or "").strip()
     if not clean_u.startswith(("http://", "https://")):
         return None
@@ -237,6 +252,8 @@ async def _download_poster_thumb(poster_url: str, dest_path: Path) -> Path | Non
                     return None
                 raw_path.write_bytes(data)
 
+        vf_filter = POSTER_CARD_VF if for_photo_card else POSTER_THUMB_VF
+        q_val = "3" if for_photo_card else "4"
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg",
             "-y",
@@ -245,16 +262,37 @@ async def _download_poster_thumb(poster_url: str, dest_path: Path) -> Path | Non
             "-i",
             str(raw_path),
             "-vf",
-            "scale='min(320,iw)':-2",
+            vf_filter,
             "-frames:v",
             "1",
             "-q:v",
-            "4",
+            q_val,
             str(dest_path),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         await asyncio.wait_for(proc.communicate(), timeout=15)
+        if not for_photo_card and proc.returncode == 0 and dest_path.is_file() and dest_path.stat().st_size > 195 * 1024:
+            # Telegram rechaza o degrada miniaturas de video > 200 KB
+            proc2 = await asyncio.create_subprocess_exec(
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(raw_path),
+                "-vf",
+                vf_filter,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "8",
+                str(dest_path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await asyncio.wait_for(proc2.communicate(), timeout=15)
+            proc = proc2
         raw_path.unlink(missing_ok=True)
         if proc.returncode == 0 and dest_path.is_file() and dest_path.stat().st_size > 0:
             return dest_path
@@ -287,6 +325,45 @@ def _build_delivery_caption(
     audio_code = str(meta.get("audio_lang") or job.download_audio_lang or "").strip().lower()
     audio_lbl = _AUDIO_LABELS.get(audio_code, audio_code.upper() if audio_code else "")
     overview = " ".join(str(meta.get("overview") or "").split()).strip()
+
+    apk_pkg = str(meta.get("apk_package") or "").strip()
+    apk_ver = str(meta.get("apk_version") or "").strip()
+    apk_dev = str(meta.get("apk_developer") or "").strip()
+    apk_fmt = str(meta.get("apk_format") or "").strip().upper()
+    apk_store = str(meta.get("apk_store") or meta.get("source_site") or "").strip().lower()
+    apk_android = str(meta.get("apk_android_req") or "").strip()
+    is_apk_job = bool(
+        apk_pkg
+        or apk_ver
+        or apk_fmt in {"APK", "XAPK", "APKM", "APKS"}
+        or apk_store in {"uptodown", "apkpure"}
+        or output_path.suffix.lower() in {".apk", ".xapk", ".apkm", ".apks"}
+    )
+    if is_apk_job:
+        app_title = title_raw or Path(job.filename).stem or "Aplicación Android"
+        ver_tag = f" (v{safe_code(apk_ver, 24)})" if (apk_ver and apk_ver.lower() not in app_title.lower()) else ""
+        lines = [f"📱 **{safe_code_words(app_title, 78)}{ver_tag}**"]
+        if job.filename:
+            lines.append(f"• **Archivo:** `{safe_code_words(job.filename, 90)}`")
+        if apk_pkg:
+            lines.append(f"• **Paquete:** `{safe_code(apk_pkg, 68)}`")
+        fmt_eff = apk_fmt or output_path.suffix.lstrip(".").upper() or "APK"
+        fmt_line = f"• **Formato:** `{fmt_eff}`"
+        if apk_android:
+            fmt_line += f" · **Android:** `{safe_code(apk_android, 24)}`"
+        lines.append(fmt_line)
+        if apk_store:
+            st_lbl = "🟢 Uptodown" if apk_store == "uptodown" else ("🔵 APKPure" if apk_store == "apkpure" else apk_store.title())
+            lines.append(f"• **Tienda:** `{st_lbl}`" + (f" ⭐ `{safe_code(rating, 10)}`" if rating and rating != "0" else ""))
+        if apk_dev:
+            lines.append(f"• **Desarrollador:** `{safe_code_words(apk_dev, 52)}`")
+        lines.append(f"• **Peso:** `{human_size(out_size)}` · **Tiempo:** `{human_duration(elapsed)}`")
+        if overview:
+            cand_cap = "\n".join(lines)
+            rem = 1010 - len(cand_cap)
+            if rem > 48:
+                lines.append(f"• **Descripción:** {safe_code_words(overview, min(380, rem - 18))}")
+        return "\n".join(lines)[:1020]
 
     if title_raw:
         ep_tag = f" · S{season or 1:02d}E{episode:02d}" if episode > 0 else ""
@@ -1030,7 +1107,11 @@ class QueueManager:
         poster_card_path = getattr(job, "_poster_card_path", None)
         if poster_card_path is None and job.poster_url and files_to_send:
             with contextlib.suppress(Exception):
-                poster_card_path = await _download_poster_thumb(job.poster_url, files_to_send[0].parent / "poster_card.jpg")
+                poster_card_path = await _download_poster_thumb(
+                    job.poster_url,
+                    files_to_send[0].parent / "poster_card.jpg",
+                    for_photo_card=True,
+                )
                 job._poster_card_path = poster_card_path
         for idx, part_path in enumerate(files_to_send, start=1):
             if job.cancel_event.is_set():
@@ -1288,6 +1369,47 @@ class QueueManager:
                         await safe_send_message(self.client, dest_chat_id, msg_txt, disable_web_page_preview=True)
                     else:
                         raise
+
+                # Si un APK/XAPK superó el límite de Telegram, guardarlo también en /ls para descarga directa
+                if part_path.suffix.lower() in {".apk", ".xapk", ".apkm", ".apks"} and self.config.workspace_dir:
+                    with contextlib.suppress(Exception):
+                        saved_apk_path = unique_workspace_path(self.config.workspace_dir, part_path.name)
+                        try:
+                            shutil.move(str(part_path), str(saved_apk_path))
+                        except OSError:
+                            shutil.copy2(str(part_path), str(saved_apk_path))
+                            part_path.unlink(missing_ok=True)
+                        apk_expires = register_workspace_ttl(
+                            self.config.workspace_dir, self.config.data_dir, saved_apk_path
+                        )
+                        ws_tok, st_u, dl_u = "", "", ""
+                        srv_p = int(getattr(self.config, "direct_link_port", 8080) or 8080)
+                        if self.direct_store is not None and hasattr(self.direct_store, "register_workspace_file"):
+                            with contextlib.suppress(Exception):
+                                if not self.direct_store.get_effective_base_url():
+                                    await self.direct_store.auto_detect_public_url()
+                                rel_apk = saved_apk_path.resolve().relative_to(self.config.workspace_dir.resolve()).as_posix()
+                                ws_tok, st_u, dl_u, _ = self.direct_store.register_workspace_file(
+                                    rel_apk,
+                                    owner_id=job.user_id,
+                                    expires_at=apk_expires,
+                                )
+                                srv_p = int(self.direct_store.status_summary().get("port") or srv_p)
+                        apk_saved_msg = format_workspace_saved_card(
+                            filename=saved_apk_path.name,
+                            size_bytes=part_size,
+                            stream_url=st_u,
+                            download_url=dl_u,
+                            ttl_hours=DEFAULT_WORKSPACE_TTL_HOURS,
+                            port=srv_p,
+                            is_video=False,
+                        )
+                        apk_saved_kb = (
+                            build_workspace_saved_keyboard(ws_tok, st_u, dl_u, is_video=False)
+                            if ws_tok
+                            else None
+                        )
+                        await self._send_text_safe(job.chat_id, apk_saved_msg, reply_markup=apk_saved_kb)
 
         if notify_dest_summary and dest_chat_id != job.chat_id:
             await self._send_text_safe(
@@ -2023,6 +2145,24 @@ class QueueManager:
 
                     vid_flag = bool(is_video_file(saved_path))
                     dest_chat_id, _dest_title = await self._resolve_destination_chat(job)
+                    if dest_chat_id != job.chat_id and job.poster_url:
+                        card_path = await _download_poster_thumb(
+                            job.poster_url,
+                            job_dir / "poster_card.jpg",
+                            for_photo_card=True,
+                        )
+                        if card_path is not None and card_path.is_file():
+                            send_client_photo = (
+                                self.user_session.client
+                                if (self.user_session.is_connected and self.user_session.client)
+                                else self.client
+                            )
+                            with contextlib.suppress(Exception):
+                                await send_client_photo.send_photo(
+                                    chat_id=dest_chat_id,
+                                    photo=str(card_path),
+                                    caption=caption[:1020],
+                                )
                     saved_msg = format_workspace_saved_card(
                         filename=saved_path.name,
                         size_bytes=out_size,

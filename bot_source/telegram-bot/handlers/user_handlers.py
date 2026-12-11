@@ -93,6 +93,26 @@ except ImportError:
         return False
     def parse_animeflv_url(url: str) -> tuple[str, str]:  # type: ignore
         return "", ""
+
+try:
+    from core.apk_stores import (
+        ApkAppDetails,
+        ApkSearchResult,
+        build_apk_filename,
+        fetch_apk_app_details,
+        is_apk_store_url,
+        search_apk_stores,
+    )
+except ImportError:
+    ApkAppDetails = Any  # type: ignore
+    ApkSearchResult = Any  # type: ignore
+    fetch_apk_app_details = None  # type: ignore
+    search_apk_stores = None  # type: ignore
+    def is_apk_store_url(url: str) -> bool:  # type: ignore
+        return False
+    def build_apk_filename(title: str, **kwargs: Any) -> str:  # type: ignore
+        return f"{title or 'app'}.apk"
+
 from core.database import Database, make_canonical_item_key
 from core.error_classify import HostLinkError
 from core.ffmpeg_engine import CompressionOptions
@@ -121,6 +141,9 @@ from core.ui_helpers import (
     SERIES_RESOLUTION_CYCLE,
     build_channels_keyboard,
     build_animeyt_search_keyboard,
+    build_apk_details_keyboard,
+    build_apk_search_keyboard,
+    build_apk_versions_keyboard,
     build_compucali_catalog_keyboard,
     build_compress_options_keyboard,
     build_host_folder_keyboard,
@@ -133,6 +156,7 @@ from core.ui_helpers import (
     build_unified_search_keyboard,
     build_url_quality_keyboard,
     build_workspace_saved_keyboard,
+    format_apk_ficha_caption,
     format_compucali_ficha_caption,
     format_parts_mode_label,
     format_series_res_label,
@@ -182,6 +206,9 @@ def register_user_handlers(
     awaiting_search_users: set[int] = set()
     pending_anime_searches: dict[str, dict[str, Any]] = {}
     awaiting_anime_search_users: set[int] = set()
+    pending_apk_searches: dict[str, dict[str, Any]] = {}
+    pending_apk_details: dict[str, dict[str, Any]] = {}
+    awaiting_apk_search_users: set[int] = set()
     awaiting_series_selection: dict[int, tuple[str, int, int]] = {}
     pending_ls_state: dict[int, tuple[str, list[WorkspaceEntry]]] = {}
 
@@ -269,6 +296,7 @@ def register_user_handlers(
             "• Envía un **enlace o magnet** → Elegir resolución, idioma de audio, comprimir o Leech\n"
             "• `/buscar <nombre>` → Buscador unificado **CompucaliTV + AnimeYT + AnimeFLV + Donghuas**\n"
             "• `/anime <nombre>` → Buscar directo en **AnimeYT y AnimeFLV**\n"
+            "• `/apk <nombre>` → Buscar y bajar `.apk` / `.xapk` de **Uptodown y APKPure** (con versiones)\n"
             "• Envía el **enlace de una serie/donghua** → Temporadas, capítulos y botón 🔔 Seguir estrenos\n"
             "• `/leech <url>` → Descargar enlace directo sin recomprimir\n"
             "• `/unzip <ruta|url> [clave]` o `/extract` → Descomprimir `.zip/.rar/.7z` (multiparte y contraseña)\n"
@@ -466,10 +494,15 @@ def register_user_handlers(
         if not await _authorized(message):
             return
         assert message.from_user is not None
-        was_waiting_search = message.from_user.id in awaiting_search_users
+        was_waiting_search = (
+            message.from_user.id in awaiting_search_users
+            or message.from_user.id in awaiting_anime_search_users
+            or message.from_user.id in awaiting_apk_search_users
+        )
         was_waiting_series = awaiting_series_selection.pop(message.from_user.id, None) is not None
         awaiting_search_users.discard(message.from_user.id)
         awaiting_anime_search_users.discard(message.from_user.id)
+        awaiting_apk_search_users.discard(message.from_user.id)
         cnt = await queue_mgr.cancel_user_jobs(message.from_user.id)
         if cnt > 0:
             await message.reply_text(f"🛑 Se han cancelado `{cnt}` de tus trabajos activos o en cola.")
@@ -921,6 +954,34 @@ def register_user_handlers(
             is_doc_url = is_non_video_file("", url)
             url_fname = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]).strip() if is_doc_url else ""
             preserve = False
+        apk_poster = ""
+        apk_meta: dict[str, Any] = {}
+        if is_apk_store_url(url) and fetch_apk_app_details is not None:
+            is_doc_url = True
+            preserve = True
+            with contextlib.suppress(Exception):
+                apk_det = await fetch_apk_app_details(url)
+                if apk_det is not None:
+                    url_fname = build_apk_filename(
+                        apk_det.title,
+                        version=apk_det.version,
+                        package_id=apk_det.package_id,
+                        package_type=apk_det.package_type,
+                    )
+                    apk_poster = apk_det.icon_url or ""
+                    apk_meta = {
+                        "title": apk_det.title or url_fname,
+                        "rating": apk_det.rating or "",
+                        "overview": apk_det.overview or "",
+                        "source_site": apk_det.store or "",
+                        "apk_package": apk_det.package_id or "",
+                        "apk_version": apk_det.version or "",
+                        "apk_format": apk_det.package_type or "APK",
+                        "apk_store": apk_det.store or "",
+                        "apk_developer": apk_det.developer or "",
+                        "apk_android_req": apk_det.android_req or "",
+                        "apk_size_text": apk_det.size_text or "",
+                    }
         if is_doc_url:
             opts.send_as_document = True
         job_id = secrets.token_hex(4)
@@ -937,6 +998,8 @@ def register_user_handlers(
             source_url=url,
             action_kind="leech",
             dedup_key=make_canonical_item_key(url),
+            poster_url=apk_poster,
+            media_meta=apk_meta,
         )
         pos = await queue_mgr.enqueue(job)
         await status_msg.edit_text(f"📥 **Leech en cola (`#{pos}`)** · Trabajo `{job_id}`")
@@ -1829,6 +1892,18 @@ def register_user_handlers(
                     )
                     return
 
+        if is_apk_store_url(url) and fetch_apk_app_details is not None:
+            shown_apk = await _show_apk_details(
+                anchor_msg,
+                user_id,
+                user_label,
+                chat_id,
+                url,
+                wait_msg=wait,
+            )
+            if shown_apk:
+                return
+
         try:
             probe: UrlProbeResult = await probe_url_info(url, config.bin_dir)
         except HostLinkError as exc:
@@ -1963,6 +2038,7 @@ def register_user_handlers(
             "languages": langs_val,
             "servers": servers_val,
             "source_site": str(meta_hint.get("source_site") or probe.extractor_key or ""),
+            "extra_meta": dict(getattr(probe, "extra_meta", None) or {}),
         }
 
         if is_non_video:
@@ -2376,13 +2452,185 @@ def register_user_handlers(
         awaiting_anime_search_users.discard(message.from_user.id)
         await _run_anime_search(message, parts[1].strip())
 
+    def _format_apk_search_summary(
+        query_text: str,
+        results: list[ApkSearchResult],
+        active_store: str = "all",
+        page: int = 0,
+        per_page: int = 6,
+    ) -> str:
+        if active_store in {"uptodown", "apkpure"}:
+            filtered = [r for r in results if getattr(r, "store", "") == active_store]
+        else:
+            filtered = list(results)
+        total = len(filtered)
+        total_pages = max(1, (total + per_page - 1) // per_page)
+        safe_page = max(0, min(page, total_pages - 1))
+        start = safe_page * per_page
+        page_items = filtered[start : start + per_page]
+        store_lbl = {
+            "all": "Uptodown + APKPure",
+            "uptodown": "🟢 Uptodown",
+            "apkpure": "🔵 APKPure",
+        }.get(active_store, "Uptodown + APKPure")
+        lines = [
+            "📱 **Buscador de APKs y XAPKs**",
+            f"`{DIVIDER}`",
+            f"├ **Consulta:** `{safe_code(query_text, 48)}`",
+            f"├ **Tienda:** `{store_lbl}` · **Resultados:** `{total}`",
+            "└ **Elige una app para ver su icono, versión, tamaño y paquete:**",
+        ]
+        if not page_items:
+            lines.append("⚠️ No hay resultados en esta tienda. Prueba cambiar a `Todo`.")
+        for idx, item in enumerate(page_items, start=start + 1):
+            badge = "🟢" if getattr(item, "store", "") == "uptodown" else "🔵"
+            meta_bits: list[str] = ["Uptodown" if getattr(item, "store", "") == "uptodown" else "APKPure"]
+            if getattr(item, "package_id", ""):
+                meta_bits.append(str(item.package_id))
+            lines.append(f"`{idx}.` {badge} `{safe_code(item.title, 48)}` (`{' · '.join(meta_bits)}`)")
+        return "\n".join(lines)
+
+    async def _show_apk_details(
+        anchor_msg: Message,
+        user_id: int,
+        user_label: str,
+        chat_id: int,
+        app_url: str,
+        *,
+        wait_msg: Message | None = None,
+        search_id: str = "",
+        hint_item: ApkSearchResult | None = None,
+    ) -> bool:
+        if fetch_apk_app_details is None:
+            return False
+        details: ApkAppDetails | None = None
+        with contextlib.suppress(Exception):
+            details = await fetch_apk_app_details(app_url)
+        if details is None:
+            if wait_msg is not None:
+                await safe_edit_panel(
+                    wait_msg,
+                    "⚠️ No se pudo cargar la ficha completa desde la tienda en este momento.\n"
+                    "Prueba seleccionar la otra tienda (Uptodown / APKPure) o inténtalo más tarde.",
+                )
+            return False
+        if hint_item is not None:
+            if not details.icon_url and getattr(hint_item, "icon_url", ""):
+                details.icon_url = hint_item.icon_url
+            if not details.package_id and getattr(hint_item, "package_id", ""):
+                details.package_id = hint_item.package_id
+            if not details.developer and getattr(hint_item, "developer", ""):
+                details.developer = hint_item.developer
+
+        if len(pending_apk_details) > 80:
+            for old_k in list(pending_apk_details.keys())[:20]:
+                pending_apk_details.pop(old_k, None)
+        ctx_id = secrets.token_hex(4)
+        pending_apk_details[ctx_id] = {
+            "user_id": user_id,
+            "user_label": user_label,
+            "chat_id": chat_id,
+            "details": details,
+            "search_id": search_id,
+            "ver_save_to_server": False,
+        }
+        cap = format_apk_ficha_caption(details)
+        kb = build_apk_details_keyboard(
+            ctx_id,
+            details,
+            has_back_to_search=bool(search_id and search_id in pending_apk_searches),
+        )
+        if details.icon_url and hasattr(anchor_msg, "reply_photo"):
+            await safe_send_photo_card(anchor_msg, details.icon_url, cap, reply_markup=kb)
+            if wait_msg is not None:
+                with contextlib.suppress(Exception):
+                    await wait_msg.delete()
+        elif wait_msg is not None:
+            await safe_edit_panel(wait_msg, cap, reply_markup=kb)
+        else:
+            await safe_reply_text(anchor_msg, cap, reply_markup=kb)
+        return True
+
+    async def _run_apk_search(message: Message, query_text: str) -> None:
+        assert message.from_user is not None
+        if search_apk_stores is None:
+            await safe_reply_text(message, "⚠️ El módulo de búsqueda APK no está disponible.")
+            return
+        clean_q = " ".join(query_text.split()).strip()
+        if is_apk_store_url(clean_q):
+            wait = await safe_reply_text(message, "📱 **Cargando ficha APK desde la tienda...**")
+            await _show_apk_details(
+                message,
+                message.from_user.id,
+                _user_label(message),
+                message.chat.id,
+                clean_q,
+                wait_msg=wait,
+            )
+            return
+        if len(clean_q) < 2:
+            await safe_reply_text(message, "⚠️ Escribe al menos 2 caracteres para buscar en Uptodown y APKPure.")
+            return
+        wait = await safe_reply_text(
+            message,
+            f"📱 **Buscando `{safe_code(clean_q, 48)}` en Uptodown y APKPure...**",
+        )
+        results = await search_apk_stores(clean_q, limit_per_store=10)
+        if not results:
+            await safe_edit_text(
+                wait,
+                f"❌ No encontré apps para `{safe_code(clean_q, 48)}` en Uptodown ni APKPure.\n"
+                "Prueba con el nombre oficial de la app o el paquete (ej. `com.whatsapp`).",
+            )
+            return
+        if len(pending_apk_searches) > 80:
+            for old_k in list(pending_apk_searches.keys())[:20]:
+                pending_apk_searches.pop(old_k, None)
+        search_id = secrets.token_hex(4)
+        pending_apk_searches[search_id] = {
+            "user_id": message.from_user.id,
+            "user_label": _user_label(message),
+            "chat_id": message.chat.id,
+            "query": clean_q,
+            "results": results,
+            "store": "all",
+            "page": 0,
+        }
+        await safe_edit_text(
+            wait,
+            _format_apk_search_summary(clean_q, results, active_store="all", page=0),
+            reply_markup=build_apk_search_keyboard(search_id, results, active_store="all", page=0),
+            disable_web_page_preview=True,
+        )
+
+    @app.on_message(filters.command(["apk", "apks"]))
+    async def cmd_apk(_client: Client, message: Message) -> None:
+        if not await _authorized(message):
+            return
+        assert message.from_user is not None
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) < 2 or not parts[1].strip():
+            awaiting_apk_search_users.add(message.from_user.id)
+            awaiting_search_users.discard(message.from_user.id)
+            awaiting_anime_search_users.discard(message.from_user.id)
+            await safe_reply_text(
+                message,
+                "📱 **Buscador de APKs y XAPKs (Uptodown + APKPure)**\n"
+                f"`{DIVIDER}`\n"
+                "Envíame ahora el **nombre de la app o juego** (o pega un enlace de Uptodown / APKPure).\n"
+                "También puedes usar `/apk nombre` directamente (o `/cancel` para salir).",
+            )
+            return
+        awaiting_apk_search_users.discard(message.from_user.id)
+        await _run_apk_search(message, parts[1].strip())
+
     @app.on_message(
         filters.text
         & ~filters.command(
             [
                 "start", "help", "id", "stats", "queue", "auto", "canal", "canales", "seguir",
                 "buscar", "search", "compucali", "pelicula", "anime", "animet", "animeyt", "animeflv",
-                "estrenos", "novedades", "ranking", "top",
+                "apk", "apks", "estrenos", "novedades", "ranking", "top",
                 "mediainfo", "ss", "setthumb", "delthumb", "setwatermark", "delwatermark",
                 "ls", "unzip", "extract", "leech", "live", "admin", "usage", "logs", "update",
                 "audit", "incidentes", "incidents", "users", "adduser", "deluser", "purge", "cancelall",
@@ -2410,6 +2658,7 @@ def register_user_handlers(
         if m_mag and is_magnet_link(m_mag.group(0)):
             awaiting_search_users.discard(message.from_user.id)
             awaiting_anime_search_users.discard(message.from_user.id)
+            awaiting_apk_search_users.discard(message.from_user.id)
             awaiting_series_selection.pop(message.from_user.id, None)
             magnet = m_mag.group(0)
             opts = await _load_user_opts(message.from_user.id)
@@ -2490,6 +2739,10 @@ def register_user_handlers(
                     )
                 return
 
+            if uid in awaiting_apk_search_users:
+                awaiting_apk_search_users.discard(uid)
+                await _run_apk_search(message, text)
+                return
             if uid in awaiting_anime_search_users:
                 awaiting_anime_search_users.discard(uid)
                 await _run_anime_search(message, text)
@@ -2509,6 +2762,7 @@ def register_user_handlers(
 
         awaiting_search_users.discard(message.from_user.id)
         awaiting_anime_search_users.discard(message.from_user.id)
+        awaiting_apk_search_users.discard(message.from_user.id)
         awaiting_series_selection.pop(message.from_user.id, None)
         url = m_url.group(0)
         opts = await _load_user_opts(message.from_user.id)
@@ -2755,6 +3009,234 @@ def register_user_handlers(
             )
             return
 
+    async def _enqueue_apk_job(
+        q_obj: CallbackQuery,
+        ctx_obj: dict[str, Any],
+        *,
+        version_opt: Any = None,
+        save_to_server: bool = False,
+    ) -> None:
+        details: ApkAppDetails = ctx_obj["details"]
+        chosen_url = str(getattr(version_opt, "url", "") or details.latest_download_page or details.url)
+        chosen_ver = str(getattr(version_opt, "version", "") or details.version or "")
+        chosen_ptype = str(getattr(version_opt, "package_type", "") or details.package_type or "APK").upper()
+        chosen_size_txt = str(getattr(version_opt, "size_text", "") or details.size_text or "")
+
+        fname = build_apk_filename(
+            details.title,
+            version=chosen_ver,
+            package_id=details.package_id,
+            package_type=chosen_ptype,
+        )
+        base_opts = await _load_user_opts(ctx_obj["user_id"])
+        job_opts = CompressionOptions.from_saved_dict(
+            base_opts.to_dict(),
+            watermark_text=base_opts.watermark_text,
+            watermark_pos=base_opts.watermark_pos,
+            send_as_document=True,
+        )
+        is_photo_card = bool(getattr(q_obj.message, "photo", None) or getattr(q_obj.message, "caption", None))
+        dest_tag = " · 💾 /ls (48h)" if save_to_server else ""
+        clean_lbl = safe_code(fname, 48, fallback="app.apk")
+        if is_photo_card:
+            with contextlib.suppress(Exception):
+                await q_obj.message.edit_reply_markup(None)
+            status_target = await safe_reply_text(
+                q_obj.message,
+                f"⏳ **Encolando paquete...** · `{clean_lbl}`{dest_tag}",
+            )
+        else:
+            status_target = q_obj.message
+
+        job_id = secrets.token_hex(4)
+        job = CompressionJob(
+            job_id=job_id,
+            user_id=ctx_obj["user_id"],
+            user_label=ctx_obj["user_label"],
+            chat_id=ctx_obj["chat_id"],
+            status_message=status_target,
+            filename=fname,
+            preserve_filename=True,
+            options=job_opts,
+            source_url=chosen_url,
+            action_kind="leech",
+            save_to_server=save_to_server,
+            dedup_key=make_canonical_item_key(
+                f"{details.store}:{details.package_id or details.url}:{chosen_ver or 'latest'}"
+            ),
+            poster_url=str(details.icon_url or ""),
+            media_meta={
+                "title": str(details.title or fname),
+                "rating": str(details.rating or ""),
+                "overview": str(details.overview or ""),
+                "source_site": str(details.store or ""),
+                "apk_package": str(details.package_id or ""),
+                "apk_version": chosen_ver,
+                "apk_format": chosen_ptype,
+                "apk_store": str(details.store or ""),
+                "apk_developer": str(details.developer or ""),
+                "apk_android_req": str(getattr(version_opt, "android_req", "") or details.android_req or ""),
+                "apk_size_text": chosen_size_txt,
+            },
+        )
+        pos = await queue_mgr.enqueue(job)
+        await safe_edit_text(
+            status_target,
+            f"⏳ **APK en cola (`#{pos}`)** · `{clean_lbl}` (`{chosen_ptype}`){dest_tag}",
+        )
+        await q_obj.answer("Paquete añadido a la cola.")
+
+    @app.on_callback_query(filters.regex(r"^apk:"))
+    async def cb_apk_actions(_client: Client, query: CallbackQuery) -> None:
+        if not await _authorized(query):
+            await query.answer("No autorizado.", show_alert=True)
+            return
+        parts = (query.data or "").split(":")
+        if len(parts) < 3:
+            return
+        action, key_id = parts[1], parts[2]
+        if action in {"noop", "vnoop"}:
+            await query.answer()
+            return
+
+        # Acciones sobre la lista de búsqueda
+        if action in {"flt", "pg", "pick", "cancel"}:
+            s_ctx = pending_apk_searches.get(key_id)
+            if not s_ctx:
+                await query.answer("Búsqueda APK expirada. Usa /apk de nuevo.", show_alert=True)
+                return
+            if action == "cancel":
+                pending_apk_searches.pop(key_id, None)
+                await safe_edit_text(query.message, "❌ Búsqueda APK cerrada.")
+                await query.answer()
+                return
+            results: list[ApkSearchResult] = s_ctx["results"]
+            cur_store = str(s_ctx.get("store") or "all")
+            if action == "flt" and len(parts) > 3:
+                s_ctx["store"] = parts[3]
+                s_ctx["page"] = 0
+                await safe_edit_text(
+                    query.message,
+                    _format_apk_search_summary(s_ctx["query"], results, s_ctx["store"], page=0),
+                    reply_markup=build_apk_search_keyboard(key_id, results, active_store=s_ctx["store"], page=0),
+                    disable_web_page_preview=True,
+                )
+                await query.answer()
+                return
+            if action == "pg" and len(parts) > 3 and parts[3].isdigit():
+                s_ctx["page"] = int(parts[3])
+                await safe_edit_text(
+                    query.message,
+                    _format_apk_search_summary(s_ctx["query"], results, cur_store, page=s_ctx["page"]),
+                    reply_markup=build_apk_search_keyboard(
+                        key_id, results, active_store=cur_store, page=s_ctx["page"]
+                    ),
+                    disable_web_page_preview=True,
+                )
+                await query.answer()
+                return
+            if action == "pick" and len(parts) > 3:
+                item_id = parts[3]
+                chosen = next((r for r in results if getattr(r, "item_id", "") == item_id), None)
+                if chosen is None:
+                    await query.answer("Aplicación no encontrada.", show_alert=True)
+                    return
+                await query.answer(f"Cargando ficha de {chosen.title[:28]}...")
+                await _show_apk_details(
+                    query.message,
+                    s_ctx["user_id"],
+                    s_ctx["user_label"],
+                    s_ctx["chat_id"],
+                    chosen.url,
+                    wait_msg=query.message,
+                    search_id=key_id,
+                    hint_item=chosen,
+                )
+                return
+
+        # Acciones sobre ficha APK y selector de versiones
+        d_ctx = pending_apk_details.get(key_id)
+        if not d_ctx:
+            await query.answer("Ficha APK expirada. Usa /apk de nuevo.", show_alert=True)
+            return
+        details: ApkAppDetails = d_ctx["details"]
+        search_id = str(d_ctx.get("search_id") or "")
+
+        if action == "close":
+            pending_apk_details.pop(key_id, None)
+            await safe_edit_panel(query.message, "❌ Ficha APK cerrada.")
+            await query.answer()
+            return
+        if action == "backsrc":
+            s_ctx = pending_apk_searches.get(search_id)
+            if not s_ctx:
+                await query.answer("Lista de resultados expirada.", show_alert=True)
+                return
+            pending_apk_details.pop(key_id, None)
+            sum_txt = _format_apk_search_summary(
+                s_ctx["query"], s_ctx["results"], s_ctx.get("store", "all"), page=int(s_ctx.get("page") or 0)
+            )
+            src_kb = build_apk_search_keyboard(
+                search_id, s_ctx["results"], active_store=s_ctx.get("store", "all"), page=int(s_ctx.get("page") or 0)
+            )
+            if getattr(query.message, "photo", None):
+                await safe_reply_text(query.message, sum_txt, reply_markup=src_kb, disable_web_page_preview=True)
+                with contextlib.suppress(Exception):
+                    await query.message.delete()
+            else:
+                await safe_edit_panel(query.message, sum_txt, reply_markup=src_kb)
+            await query.answer()
+            return
+        if action in {"dl", "ls"}:
+            pending_apk_details.pop(key_id, None)
+            await _enqueue_apk_job(query, d_ctx, save_to_server=(action == "ls"))
+            return
+        if action in {"vers", "vpg", "vdest", "vficha", "vdl"}:
+            versions = list(details.versions or [])
+            if action == "vficha":
+                cap = format_apk_ficha_caption(details)
+                kb = build_apk_details_keyboard(
+                    key_id,
+                    details,
+                    has_back_to_search=bool(search_id and search_id in pending_apk_searches),
+                )
+                await safe_edit_panel(query.message, cap, reply_markup=kb)
+                await query.answer()
+                return
+            if not versions:
+                await query.answer("No hay otras versiones listadas para esta app.", show_alert=True)
+                return
+            pg = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+            if action == "vdest":
+                d_ctx["ver_save_to_server"] = not bool(d_ctx.get("ver_save_to_server"))
+            if action == "vdl":
+                v_idx = pg
+                if v_idx < 0 or v_idx >= len(versions):
+                    await query.answer("Versión no disponible.", show_alert=True)
+                    return
+                chosen_opt = versions[v_idx]
+                save_srv = bool(d_ctx.get("ver_save_to_server"))
+                pending_apk_details.pop(key_id, None)
+                await _enqueue_apk_job(query, d_ctx, version_opt=chosen_opt, save_to_server=save_srv)
+                return
+
+            ver_cap = (
+                f"📚 **Versiones disponibles · {safe_code(details.title, 48)}**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Paquete:** `{safe_code(details.package_id or 'N/D', 52)}`\n"
+                f"├ **Versiones encontradas:** `{len(versions)}`\n"
+                "└ **Pulsa una versión para descargarla directamente:**"
+            )
+            ver_kb = build_apk_versions_keyboard(
+                key_id,
+                versions,
+                page=pg,
+                save_to_server=bool(d_ctx.get("ver_save_to_server")),
+            )
+            await safe_edit_panel(query.message, ver_cap, reply_markup=ver_kb)
+            await query.answer()
+            return
+
     @app.on_callback_query(filters.regex(r"^menu:"))
     async def cb_menu(_client: Client, query: CallbackQuery) -> None:
         if not await _authorized(query):
@@ -2782,6 +3264,19 @@ def register_user_handlers(
                 "(o usa `/anime nombre`, `/cancel` para cancelar).",
             )
             await query.answer("Escribe el nombre del anime a buscar.")
+            return
+        if act == "apk":
+            awaiting_apk_search_users.add(query.from_user.id)
+            awaiting_search_users.discard(query.from_user.id)
+            awaiting_anime_search_users.discard(query.from_user.id)
+            await safe_reply_text(
+                query.message,
+                "📱 **Buscador de APKs y XAPKs (Uptodown + APKPure)**\n"
+                f"`{DIVIDER}`\n"
+                "Envíame ahora el **nombre de la app o juego** que quieres buscar "
+                "(o pega un enlace de Uptodown / APKPure, `/cancel` para salir).",
+            )
+            await query.answer("Escribe el nombre de la app a buscar.")
             return
         if act == "toggle_auto":
             u = await db.get_user(query.from_user.id)
@@ -3136,6 +3631,7 @@ def register_user_handlers(
                     "overview": str(ctx_obj.get("overview") or ""),
                     "audio_lang": selected_alang,
                     "source_site": str(ctx_obj.get("source_site") or ctx_obj.get("extractor_key") or ""),
+                    **dict(ctx_obj.get("extra_meta") or {}),
                 },
                 preferred_source_url=preferred_source_url,
                 preferred_source_label=preferred_source_label,
@@ -3338,6 +3834,7 @@ def register_user_handlers(
                 "overview": str(ctx.get("overview") or ""),
                 "audio_lang": selected_alang,
                 "source_site": str(ctx.get("source_site") or ctx.get("extractor_key") or ""),
+                **dict(ctx.get("extra_meta") or {}),
             },
             preferred_source_url=pref_url,
             preferred_source_label=pref_lbl,

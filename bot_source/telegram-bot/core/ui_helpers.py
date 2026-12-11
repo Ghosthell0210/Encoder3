@@ -14,6 +14,7 @@ from hydrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 if TYPE_CHECKING:
     from core.animeyt import AnimeYTSearchResult
+    from core.apk_stores import ApkAppDetails, ApkSearchResult, ApkVersionOption
     from core.archive_tools import WorkspaceEntry
     from core.compucalitv import CompucaliSearchResult, CompucaliServerCandidate
     from core.database import WatchedChannelRecord
@@ -293,6 +294,9 @@ def build_main_menu_keyboard(is_owner: bool, auto_mode: bool = False) -> InlineK
         [
             InlineKeyboardButton("🔎 Buscador (Cine y Anime)", callback_data="menu:buscar"),
             InlineKeyboardButton("🌸 Buscar Anime", callback_data="menu:animet"),
+        ],
+        [
+            InlineKeyboardButton("📱 Buscar APKs (Uptodown / APKPure)", callback_data="menu:apk"),
         ],
         [
             InlineKeyboardButton("📊 Mis Estadísticas", callback_data="menu:stats"),
@@ -1613,4 +1617,218 @@ def build_compucali_catalog_keyboard(
 
     rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"est:cancel:{catalog_id}")])
     return InlineKeyboardMarkup(rows)
+
+
+def format_apk_ficha_caption(
+    details: Any,
+    extra_lines: list[str] | None = None,
+) -> str:
+    """Construye la ficha completa de una app Android (Uptodown / APKPure)."""
+    store = str(getattr(details, "store", "") or "").lower()
+    store_badge = "🟢 Uptodown" if store == "uptodown" else ("🔵 APKPure" if store == "apkpure" else "🏪 APK Store")
+    title = safe_code_words(getattr(details, "title", "") or "Aplicación Android", 84, fallback="Aplicación Android")
+    pkg_id = safe_code(getattr(details, "package_id", "") or "", 72, fallback="")
+    version = safe_code(getattr(details, "version", "") or "", 40, fallback="")
+    pkg_type = safe_code(getattr(details, "package_type", "") or "APK", 12, fallback="APK").upper()
+    size_txt = str(getattr(details, "size_text", "") or "").strip()
+    size_bytes = int(getattr(details, "size_bytes", 0) or 0)
+    if not size_txt and size_bytes > 0:
+        size_txt = human_size(size_bytes)
+    developer = safe_code_words(getattr(details, "developer", "") or "", 56, fallback="")
+    android_req = safe_code(getattr(details, "android_req", "") or "", 28, fallback="")
+    rating = safe_code(getattr(details, "rating", "") or "", 12, fallback="")
+    overview = " ".join(str(getattr(details, "overview", "") or "").replace("`", "'").split()).strip()
+
+    lines: list[str] = [f"📱 **{title}**"]
+    if pkg_id:
+        lines.append(f"├ **Paquete:** `{pkg_id}`")
+    ver_lbl = version or "Última disponible"
+    lines.append(f"├ **Versión:** `{ver_lbl}` · **Formato:** `{pkg_type}`")
+    if size_txt:
+        lines.append(f"├ **Tamaño:** `{safe_code(size_txt, 32)}`")
+    if developer:
+        lines.append(f"├ **Desarrollador:** `{developer}`")
+    meta_bits: list[str] = [store_badge]
+    if android_req:
+        meta_bits.append(f"🤖 {android_req}")
+    if rating and rating != "0":
+        meta_bits.append(f"⭐ {rating}")
+    lines.append(f"└ **Tienda:** `{' · '.join(meta_bits)}`")
+
+    if pkg_type == "XAPK":
+        lines.append("ℹ️ _Paquete `.xapk` (bundle con splits/OBB). Se entrega intacto tal como viene de la tienda._")
+
+    for el in (extra_lines or []):
+        if str(el or "").strip():
+            lines.append(str(el).strip())
+
+    if overview:
+        used_len = sum(len(ln) + 1 for ln in lines) + 20
+        avail = max(80, min(320, 1005 - used_len))
+        syn = safe_code_words(overview, avail, fallback="")
+        if syn:
+            lines.append(f"\n📖 **Descripción:**\n{syn}")
+
+    txt = "\n".join(lines)
+    if len(txt) > 1015:
+        txt = txt[:1012].rstrip() + "..."
+    return txt
+
+
+def build_apk_search_keyboard(
+    search_id: str,
+    results: list[Any],
+    active_store: str = "all",
+    page: int = 0,
+    per_page: int = 6,
+) -> InlineKeyboardMarkup:
+    """Teclado interactivo con filtro por tienda (Uptodown / APKPure) y paginación."""
+    if active_store in {"uptodown", "apkpure"}:
+        filtered = [r for r in results if getattr(r, "store", "") == active_store]
+    else:
+        filtered = list(results)
+    total = len(filtered)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_items = filtered[start : start + per_page]
+
+    def _flt(code: str, lbl: str) -> str:
+        return f"✅ {lbl}" if active_store == code else lbl
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(_flt("all", "Todo"), callback_data=f"apk:flt:{search_id}:all"),
+            InlineKeyboardButton(_flt("uptodown", "🟢 Uptodown"), callback_data=f"apk:flt:{search_id}:uptodown"),
+            InlineKeyboardButton(_flt("apkpure", "🔵 APKPure"), callback_data=f"apk:flt:{search_id}:apkpure"),
+        ]
+    ]
+
+    for item in slice_items:
+        store = getattr(item, "store", "uptodown")
+        badge = "🟢" if store == "uptodown" else "🔵"
+        item_id = getattr(item, "item_id", "")
+        title = str(getattr(item, "title", "App") or "App")
+        pkg = str(getattr(item, "package_id", "") or "")
+        lbl = f"{badge} {title}"
+        if pkg and len(lbl) < 34:
+            lbl = f"{lbl} ({pkg})"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    lbl[:52],
+                    callback_data=f"apk:pick:{search_id}:{item_id}",
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"apk:pg:{search_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"apk:noop:{search_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"apk:pg:{search_id}:{page + 1}"))
+        rows.append(nav)
+
+    rows.append([InlineKeyboardButton("❌ Cerrar", callback_data=f"apk:cancel:{search_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_apk_details_keyboard(
+    ctx_id: str,
+    details: Any,
+    *,
+    has_back_to_search: bool = False,
+) -> InlineKeyboardMarkup:
+    """Teclado de ficha APK: última versión, historial de versiones y guardar en /ls."""
+    pkg_type = str(getattr(details, "package_type", "APK") or "APK").upper()
+    ver = str(getattr(details, "version", "") or "").strip()
+    ver_tag = f" v{ver}" if ver else " (Última)"
+    versions = list(getattr(details, "versions", []) or [])
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                f"📥 Descargar {pkg_type}{ver_tag}"[:52],
+                callback_data=f"apk:dl:{ctx_id}",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "💾 Guardar en /ls (48h)",
+                callback_data=f"apk:ls:{ctx_id}",
+            )
+        ],
+    ]
+    if versions:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"📚 Versiones anteriores ({len(versions)})",
+                    callback_data=f"apk:vers:{ctx_id}:0",
+                )
+            ]
+        )
+    nav_row: list[InlineKeyboardButton] = []
+    if has_back_to_search:
+        nav_row.append(InlineKeyboardButton("🔙 Resultados", callback_data=f"apk:backsrc:{ctx_id}"))
+    nav_row.append(InlineKeyboardButton("❌ Cerrar", callback_data=f"apk:close:{ctx_id}"))
+    rows.append(nav_row)
+    return InlineKeyboardMarkup(rows)
+
+
+def build_apk_versions_keyboard(
+    ctx_id: str,
+    versions: list[Any],
+    page: int = 0,
+    per_page: int = 6,
+    *,
+    save_to_server: bool = False,
+) -> InlineKeyboardMarkup:
+    """Teclado paginado para elegir entre versiones anteriores de una app."""
+    total = len(versions)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    start = page * per_page
+    slice_vers = versions[start : start + per_page]
+
+    dest_lbl = "💾 Guardar en /ls (48h)" if save_to_server else "📤 Enviar a Telegram / Canal"
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(f"Destino: {dest_lbl}", callback_data=f"apk:vdest:{ctx_id}:{page}")]
+    ]
+    for offset, opt in enumerate(slice_vers):
+        abs_idx = start + offset
+        ver = str(getattr(opt, "version", "") or f"#{abs_idx + 1}").strip()
+        ptype = str(getattr(opt, "package_type", "APK") or "APK").upper()
+        sz = str(getattr(opt, "size_text", "") or "").strip()
+        dt = str(getattr(opt, "date_text", "") or "").strip()
+        tail = sz or dt
+        lbl = f"🏷 v{ver.lstrip('vV')} · {ptype}" + (f" · {tail}" if tail else "")
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    lbl[:52],
+                    callback_data=f"apk:vdl:{ctx_id}:{abs_idx}",
+                )
+            ]
+        )
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Ant.", callback_data=f"apk:vpg:{ctx_id}:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data=f"apk:vnoop:{ctx_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Sig. ➡️", callback_data=f"apk:vpg:{ctx_id}:{page + 1}"))
+        rows.append(nav)
+
+    rows.append(
+        [
+            InlineKeyboardButton("🔙 Ficha", callback_data=f"apk:vficha:{ctx_id}"),
+            InlineKeyboardButton("❌ Cerrar", callback_data=f"apk:close:{ctx_id}"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
 

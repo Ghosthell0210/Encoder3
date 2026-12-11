@@ -117,6 +117,24 @@ except ImportError:
         return [], [], []
     def plan_animeflv_download_candidates(*args: Any, **kwargs: Any) -> list[tuple[str, str]]:  # type: ignore
         return []
+
+try:
+    from core.apk_stores import (
+        build_apk_filename,
+        fetch_apk_app_details,
+        is_apk_store_url,
+        resolve_apk_download_target,
+    )
+except ImportError:
+    def is_apk_store_url(url: str) -> bool:  # type: ignore
+        return False
+    async def fetch_apk_app_details(url: str) -> Any:  # type: ignore
+        return None
+    async def resolve_apk_download_target(*args: Any, **kwargs: Any) -> Any:  # type: ignore
+        raise RuntimeError("Módulo core.apk_stores no disponible.")
+    def build_apk_filename(title: str, **kwargs: Any) -> str:  # type: ignore
+        return f"{title or 'app'}.apk"
+
 from core import net_guard
 from core.archive_tools import (
     DEFAULT_WORKSPACE_TTL_HOURS,
@@ -182,7 +200,7 @@ _UA = (
 
 _NON_VIDEO_EXTS = frozenset({
     ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst",
-    ".iso", ".img", ".bin", ".apk", ".xapk", ".exe", ".msi", ".deb", ".rpm",
+    ".iso", ".img", ".bin", ".apk", ".xapk", ".apkm", ".apks", ".exe", ".msi", ".deb", ".rpm",
     ".dmg", ".pkg", ".pdf", ".epub", ".doc", ".docx", ".xls", ".xlsx",
     ".ppt", ".pptx", ".txt", ".csv", ".json", ".xml", ".rom", ".sha256", ".md5",
 })
@@ -230,6 +248,9 @@ def is_non_video_file(filename: str = "", url: str = "", content_type: str = "")
         "application/x-xz",
         "application/x-iso9660-image",
         "application/vnd.android.package-archive",
+        "application/xapk",
+        "application/vnd.apkm",
+        "application/vnd.android.apkm",
         "application/pdf",
         "application/epub+zip",
         "text/plain",
@@ -299,6 +320,7 @@ class UrlProbeResult:
     servers: list[str] = field(default_factory=list)
     server_candidates: list[Any] = field(default_factory=list)
     ccv_post: Any = None
+    extra_meta: dict[str, str] = field(default_factory=dict)
 
 
 def _estimate_stream_bytes(fmt: dict[str, Any], duration_sec: float, height: int) -> int:
@@ -1691,6 +1713,49 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
             raise
         except Exception as exc:
             logger.debug("Probe dedicado AnimeFLV falló (%s): %s", url[:60], exc)
+
+    if is_apk_store_url(url):
+        try:
+            apk_det = await fetch_apk_app_details(url)
+            if apk_det is not None:
+                apk_fname = build_apk_filename(
+                    apk_det.title,
+                    version=apk_det.version,
+                    package_id=apk_det.package_id,
+                    package_type=apk_det.package_type,
+                )
+                probe_target_url = (
+                    apk_det.url
+                    if url.rstrip("/").lower().endswith("/versions")
+                    else url
+                )
+                return UrlProbeResult(
+                    url=probe_target_url,
+                    title=apk_det.title or apk_det.package_id or "Android App",
+                    is_direct_file=True,
+                    is_non_video=True,
+                    direct_size=int(apk_det.size_bytes or 0),
+                    filename=apk_fname,
+                    extractor_key=apk_det.store,
+                    media_id=apk_det.package_id or apk_det.url,
+                    poster_url=apk_det.icon_url or "",
+                    overview=apk_det.overview or "",
+                    rating=apk_det.rating or "",
+                    extra_meta={
+                        "apk_package": apk_det.package_id or "",
+                        "apk_version": apk_det.version or "",
+                        "apk_format": apk_det.package_type or "APK",
+                        "apk_store": apk_det.store or "",
+                        "apk_developer": apk_det.developer or "",
+                        "apk_android_req": apk_det.android_req or "",
+                        "apk_size_text": apk_det.size_text or "",
+                        "apk_app_url": apk_det.url or "",
+                    },
+                )
+        except ValueError:
+            raise
+        except Exception as exc:
+            logger.debug("Probe dedicado APK (%s) falló: %s", url[:60], exc)
 
     host = identify_file_host(url)
     if host in {"mega", "gofile"} or (host == "megaup" and "/folder/" in url.lower()):
@@ -4403,6 +4468,92 @@ async def download_from_url(
 
             tail_afv = afv_errs[-1] if afv_errs else "sin fuentes disponibles"
             raise RuntimeError(f"No se pudo descargar '{afv_post.title}' desde AnimeFLV ({tail_afv}).")
+
+    if is_apk_store_url(url):
+        await _emit_stage("Resolviendo paquete APK/XAPK en la tienda...")
+        clean_hint = filename_hint.strip() if filename_hint else ""
+        hint_has_apk_ext = clean_hint.lower().endswith((".apk", ".xapk", ".apkm", ".apks"))
+        apk_target = await resolve_apk_download_target(
+            url,
+            title="" if hint_has_apk_ext else clean_hint,
+            bin_dir=bin_dir,
+        )
+        resolved_ext = f".{(apk_target.package_type or 'apk').strip('.').lower()}"
+        if resolved_ext not in {".apk", ".xapk", ".apkm", ".apks"}:
+            resolved_ext = ".apk"
+        if hint_has_apk_ext:
+            base_hint = Path(clean_hint).stem
+            safe_base = "".join(c if (c.isalnum() or c in " -_.()[]") else "_" for c in base_hint).strip(" .")
+            apk_fname = f"{safe_base or 'app'}{resolved_ext}"
+        else:
+            apk_fname = apk_target.filename or f"aplicacion{resolved_ext}"
+
+        dl_headers = {**extra_headers, **(apk_target.headers or {})}
+        if apk_target.cookies and "Cookie" not in dl_headers and "cookie" not in dl_headers:
+            c_pairs = [
+                f"{c['name']}={c['value']}"
+                for c in apk_target.cookies
+                if c.get("name") and c.get("value")
+            ]
+            if c_pairs:
+                dl_headers["Cookie"] = "; ".join(c_pairs)
+
+        out_apk = dest_dir / apk_fname
+        await _emit_stage(f"Descargando {apk_target.package_type or 'APK'}...")
+        try:
+            out_apk = await _stream_direct_http_or_curl(
+                apk_target.download_url,
+                out_apk,
+                dl_headers,
+                cancel_event,
+                expected_size=int(apk_target.size_bytes or 0),
+                on_progress=on_progress,
+            )
+        except (JobCancelledError, ValueError):
+            raise
+        except Exception as apk_dl_exc:
+            # Si falló por bloqueo/HTML y Chromium está disponible, intentar descarga directa en navegador
+            if is_playwright_available():
+                try:
+                    from core.gofile_browser import download_via_browser_click
+
+                    pw_out = await download_via_browser_click(
+                        apk_target.download_url,
+                        dest_dir,
+                        bin_dir=bin_dir,
+                        cancel_event=cancel_event,
+                    )
+                    if pw_out.is_file() and pw_out.stat().st_size > 0:
+                        if pw_out.name != apk_fname and pw_out.suffix.lower() in {".apk", ".xapk", ".apkm", ".apks"}:
+                            target_pw = dest_dir / f"{Path(apk_fname).stem}{pw_out.suffix.lower()}"
+                            pw_out.replace(target_pw)
+                            out_apk = target_pw
+                        else:
+                            out_apk = pw_out
+                    else:
+                        raise apk_dl_exc
+                except (JobCancelledError, ValueError):
+                    raise
+                except Exception:
+                    raise apk_dl_exc
+            else:
+                raise
+
+        if not out_apk.is_file() or out_apk.stat().st_size <= 0:
+            raise RuntimeError("La descarga del paquete APK terminó vacía.")
+        with out_apk.open("rb") as _fp:
+            _head = _fp.read(128)
+        if _looks_like_html_bytes(_head):
+            out_apk.unlink(missing_ok=True)
+            raise HtmlInsteadOfFileError(
+                "La tienda devolvió una página HTML/antivirus en lugar del binario .apk/.xapk."
+            )
+        if not _head.startswith(b"PK"):
+            out_apk.unlink(missing_ok=True)
+            raise RuntimeError(
+                "El archivo descargado no tiene firma ZIP/APK válida (posible bloqueo temporal de la tienda)."
+            )
+        return out_apk
 
     orig_url = url
     host = identify_file_host(url)
