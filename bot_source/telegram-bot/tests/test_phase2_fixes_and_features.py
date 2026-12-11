@@ -634,9 +634,9 @@ class TestPhase2GitUpdaterSpecificity(unittest.TestCase):
         self.assertIn("Buzzheavier", msg)
         self.assertIn("/estrenos", msg)
         self.assertIn("48h", msg)
-        self.assertIn("Donghua", msg)
+        self.assertIn("Comandos actualizados", msg)
         self.assertIn("abcdef1", msg)
-        self.assertIn("uploader.py", msg)
+        self.assertIn("📁 Cambios:", msg)
 
 
 class TestPhase2ThreeDonghuaWebSearch(unittest.IsolatedAsyncioTestCase):

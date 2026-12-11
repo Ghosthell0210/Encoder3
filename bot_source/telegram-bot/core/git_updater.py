@@ -505,90 +505,97 @@ def _strip_bullet_tag(line: str, pattern: re.Pattern[str]) -> str:
 
 
 def format_update_channel_announcement(summary_text: str) -> str:
-    """Da formato visual, detallado y resumido en español al aviso de actualización para el canal."""
+    """Genera un changelog profesional, claro y orientado al usuario siguiendo la plantilla requerida."""
     raw_lines = [ln.strip() for ln in (summary_text or "").splitlines() if ln.strip()]
     if not raw_lines:
         raw_lines = ["• 🔧 **Corregido:** Sincronización de mantenimiento desde GitHub"]
 
-    added: list[str] = []
-    removed: list[str] = []
-    fixed: list[str] = []
-    other: list[str] = []
-    meta_lines: list[str] = []
+    novelties: list[str] = []
+    improvements: list[str] = []
+    fixes: list[str] = []
+    removals: list[str] = []
+    
+    detected_sha = ""
+    detected_files_count = 0
 
     for ln in raw_lines:
         clean = ln.lstrip("•-* ").strip()
         if not clean:
             continue
         low = clean.lower()
-        if clean.startswith("📌 Versión") or low.startswith("versión `") or "archivo(s)" in low:
-            meta_lines.append(_strip_bullet_tag(clean, re.compile(r"^📌\s*", re.IGNORECASE)))
-        elif "quitado:" in low or "eliminado:" in low or "retirado:" in low or clean.startswith("🗑️"):
-            removed.append(
-                _strip_bullet_tag(
-                    clean,
-                    re.compile(r"^(?:🗑️\s*)?(?:\*\*)?(?:Quitado|Eliminado|Retirado):?(?:\*\*)?\s*", re.IGNORECASE),
-                )
-            )
-        elif "corregido:" in low or "arreglado:" in low or clean.startswith("🔧"):
-            fixed.append(
-                _strip_bullet_tag(
-                    clean,
-                    re.compile(
-                        r"^(?:🔧\s*)?(?:\*\*)?(?:Corregido(?:\s*/\s*Añadido)?|Arreglado):?(?:\*\*)?\s*",
-                        re.IGNORECASE,
-                    ),
-                )
-            )
-        elif "añadido:" in low or clean.startswith("✨"):
-            added.append(
-                _strip_bullet_tag(
-                    clean,
-                    re.compile(r"^(?:✨\s*)?(?:\*\*)?Añadido:?(?:\*\*)?\s*", re.IGNORECASE),
-                )
-            )
-        elif clean.startswith(("♻️", "⚡", "📌", "📝", "💬")):
-            other.append(
-                _strip_bullet_tag(
-                    clean,
-                    re.compile(
-                        r"^(?:[♻️⚡📌📝💬]\s*)?(?:\*\*)?(?:Mejorado|Optimizado|Nota):?(?:\*\*)?\s*",
-                        re.IGNORECASE,
-                    ),
-                )
-            )
+
+        if "versión" in low or "commit" in low or "`" in clean:
+            m_sha = re.search(r"`([0-9a-f]{7,40})`", clean)
+            if m_sha and not detected_sha:
+                detected_sha = m_sha.group(1)[:7]
+        if "archivo" in low:
+            m_fc = re.search(r"(\d+)\s*archivo", low)
+            if m_fc and detected_files_count == 0:
+                detected_files_count = int(m_fc.group(1))
+
+        if clean.startswith("✨") or "añadido:" in low or "nuevo:" in low or "soporte" in low:
+            text = _strip_bullet_tag(clean, re.compile(r"^(?:✨\s*)?(?:\*\*)?(?:Añadido|Nuevo):?(?:\*\*)?\s*", re.IGNORECASE))
+            if text and text not in novelties:
+                novelties.append(text)
+        elif clean.startswith("🗑️") or "quitado:" in low or "eliminado:" in low or "retirado:" in low:
+            text = _strip_bullet_tag(clean, re.compile(r"^(?:🗑️\s*)?(?:\*\*)?(?:Quitado|Eliminado|Retirado):?(?:\*\*)?\s*", re.IGNORECASE))
+            if text and text not in removals:
+                removals.append(text)
+        elif clean.startswith("🔧") or "corregido:" in low or "arreglado:" in low or "reparado:" in low or "solucionado:" in low:
+            text = _strip_bullet_tag(clean, re.compile(r"^(?:🔧\s*)?(?:\*\*)?(?:Corregido|Arreglado|Reparado|Solucionado):?(?:\*\*)?\s*", re.IGNORECASE))
+            if text and text not in fixes:
+                fixes.append(text)
+        elif clean.startswith(("♻️", "⚡", "📌", "📝", "💬")) or "mejorado:" in low or "optimizado:" in low or "actualizado:" in low:
+            text = _strip_bullet_tag(clean, re.compile(r"^(?:[♻️⚡📌📝💬]\s*)?(?:\*\*)?(?:Mejorado|Optimizado|Actualizado|Nota):?(?:\*\*)?\s*", re.IGNORECASE))
+            if text and text not in improvements:
+                improvements.append(text)
         else:
-            other.append(clean)
+            if clean and not clean.startswith("📌") and len(clean) > 5:
+                if clean not in improvements:
+                    improvements.append(clean)
 
-    def _render_tree_block(title: str, items: list[str]) -> list[str]:
-        clean_items = [it for it in items if it]
-        if not clean_items:
-            return []
-        block = [title]
-        for idx, it in enumerate(clean_items):
-            connector = "└" if idx == len(clean_items) - 1 else "├"
-            block.append(f"{connector} {it}")
-        return block
+    if not novelties and not improvements and not fixes and not removals:
+        improvements.append("Sincronización de mejoras y optimizaciones generales del sistema.")
 
-    sections: list[str] = []
-    for title, bucket in (
-        ("✨ **Añadido**", added),
-        ("🔧 **Arreglado**", fixed),
-        ("🗑️ **Quitado / Limpiado**", removed),
-        ("♻️ **Mejoras / Módulos**", other),
-        ("📦 **Versión y archivos**", meta_lines),
-    ):
-        blk = _render_tree_block(title, bucket)
-        if blk:
-            sections.append("\n".join(blk))
+    blocks = ["🚀 Actualización del bot", "━━━━━━━━━━━━━━━━━━━━"]
 
-    body = "\n\n".join(sections) if sections else "• 🔧 Sincronización de mantenimiento desde GitHub"
-    return (
-        "🚀 **Bot Actualizado · Novedades**\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"{body}\n\n"
-        "🟢 *Bot reiniciado y 100% operativo.*"
-    )[:3950]
+    if novelties:
+        blocks.append("✨ Novedades")
+        for item in novelties[:4]:
+            blocks.append(f"• {item}")
+        blocks.append("")
+
+    if improvements:
+        blocks.append("⚡ Mejoras")
+        for item in improvements[:4]:
+            blocks.append(f"• {item}")
+        blocks.append("")
+
+    if fixes:
+        blocks.append("🛠 Correcciones")
+        for item in fixes[:4]:
+            blocks.append(f"• {item}")
+        blocks.append("")
+
+    if removals:
+        blocks.append("🗑 Eliminaciones")
+        for item in removals[:3]:
+            blocks.append(f"• {item}")
+        blocks.append("")
+
+    while blocks and blocks[-1] == "":
+        blocks.pop()
+
+    blocks.append("━━━━━━━━━━━━━━━━━━━━")
+    sha_str = f'"{detected_sha[:7]}"' if detected_sha else '"latest"'
+    blocks.append(f"📦 Versión: {sha_str}")
+    if detected_files_count > 0:
+        blocks.append(f"📁 Cambios: {detected_files_count} archivos modificados.")
+
+    blocks.append("")
+    blocks.append("🟢 Bot actualizado y operativo.")
+
+    return "\n".join(blocks)[:3950]
 
 
 async def get_current_git_sha(repo_root: Path, app_dir: Path | None = None) -> str:

@@ -788,13 +788,13 @@ class ApkStoresAndThumbsTests(unittest.IsolatedAsyncioTestCase):
             commit_sha="a1b2c3d4e5",
         )
         card = format_update_channel_announcement(summary)
-        self.assertIn("Bot Actualizado", card)
-        self.assertIn("✨ **Añadido**", card)
-        self.assertIn("🔧 **Arreglado**", card)
-        self.assertIn("🗑️ **Quitado / Limpiado**", card)
-        self.assertIn("📦 **Versión y archivos**", card)
+        self.assertIn("Actualización del bot", card)
+        self.assertIn("✨ Novedades", card)
+        self.assertIn("🛠 Correcciones", card)
+        self.assertIn("🗑 Eliminaciones", card)
+        self.assertIn("📦 Versión:", card)
         self.assertIn("a1b2c3d", card)
-        self.assertIn("🟢 *Bot reiniciado y 100% operativo.*", card)
+        self.assertIn("🟢 Bot actualizado y operativo.", card)
 
 
 if __name__ == "__main__":

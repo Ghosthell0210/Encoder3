@@ -946,7 +946,7 @@ class TestAnimeYTAndCompucaliTV(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(summary)
         formatted = git_updater.format_update_channel_announcement(summary)
-        self.assertIn("Bot Actualizado", formatted)
+        self.assertIn("Actualización del bot", formatted)
 
         sent_messages: list[tuple[int, str]] = []
 
