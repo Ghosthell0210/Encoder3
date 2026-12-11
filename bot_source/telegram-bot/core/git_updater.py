@@ -211,17 +211,19 @@ async def _sync_requirements(repo_root: Path) -> bool:
 
 
 _FILE_SPECIFIC_HINTS: tuple[tuple[str, str], ...] = (
+    ("core/apk_stores.py", "📱 Tiendas APK (Uptodown y APKPure): buscador, fichas y versiones"),
     ("core/compucalitv.py", "🎬 CompucaliTV: extracción de enlaces, calidad y fichas"),
     ("core/animeyt.py", "🌸 AnimeYT: episodios, idiomas y buscador"),
+    ("core/animeflv.py", "🍥 AnimeFLV: catálogo de episodios y servidores"),
     ("core/gofile_browser.py", "🌐 Respaldo Chromium para GoFile, MegaUp y Transfer.it"),
     ("core/host_extractors.py", "🔗 Extractores de servidores de descarga"),
-    ("core/uploader.py", "⬇️⬆️ Motor de descargas, subidas y streaming directo"),
-    ("core/queue_manager.py", "⚙️ Cola de trabajos, reintentos y entrega"),
-    ("core/archive_tools.py", "📁 Gestor /ls y extracción de archivos comprimidos"),
-    ("core/ui_helpers.py", "🖼️ Tarjetas y botones interactivos"),
+    ("core/uploader.py", "⬇️⬆️ Motor de descargas, subidas y enlaces directos"),
+    ("core/queue_manager.py", "⚙️ Cola de trabajos, entregas a /canal y miniaturas"),
+    ("core/archive_tools.py", "📁 Gestor /ls y nombres limpios de archivos"),
+    ("core/ui_helpers.py", "🖼️ Tarjetas, fichas y botones interactivos"),
     ("handlers/user_handlers.py", "💬 Comandos y flujos interactivos del bot"),
     ("handlers/admin_handlers.py", "🛠️ Panel admin y herramientas del propietario"),
-    ("core/fast_transfer.py", "⚡ Transferencia MTProto en Telegram"),
+    ("core/fast_transfer.py", "⚡ Transferencia MTProto multi-socket y cancelación limpia"),
     ("core/ffmpeg_engine.py", "🎞️ Motor de compresión FFmpeg"),
     ("core/series_extractor.py", "📺 Catálogo de temporadas y capítulos en series"),
     ("core/unified_search.py", "🔎 Buscador unificado (/buscar)"),
@@ -229,9 +231,10 @@ _FILE_SPECIFIC_HINTS: tuple[tuple[str, str], ...] = (
     ("core/live_monitor.py", "🔔 Monitor de directos y estrenos"),
     ("core/web_sniffer.py", "🕸️ Sniffer web Chromium para streams"),
     ("core/torrent_downloader.py", "🧲 Descargas Torrent y Magnet"),
-    ("core/git_updater.py", "🔄 Actualizador desde GitHub"),
+    ("core/git_updater.py", "🔄 Actualizador desde GitHub y avisos del canal"),
     ("core/self_healer.py", "🩺 Auto-reparación al reiniciar"),
     ("core/net_guard.py", "🛡️ Protección de red y DNS"),
+    ("core/database.py", "🗄️ Base de datos y configuración"),
     ("bot.py", "🚀 Arranque y configuración inicial"),
 )
 
@@ -241,15 +244,59 @@ _NOISE_COMMIT_RE = re.compile(
 )
 
 _ADDED_PREFIX_RE = re.compile(
-    r"^(?:feat(?:\([^)]*\))?:|add:|añad[eo]|agreg[ao]|nuev[oa]|implement[ao]|habilit[ao])\s*",
+    r"^(?:feat(?:\([^)]*\))?:|add:|added:|(?:añad[eo](?:do)?|agreg[ao](?:do)?|nuev[oa]|implement[ao](?:do)?|habilit[ao](?:do)?)(?::|\b))\s*",
+    re.IGNORECASE,
+)
+_ADDED_STRIP_RE = re.compile(
+    r"^(?:feat(?:\([^)]*\))?:|add:|added:|añadido:|agregado:)\s*",
+    re.IGNORECASE,
+)
+_REMOVED_PREFIX_RE = re.compile(
+    r"^(?:rem(?:ove|oved)?(?:\([^)]*\))?:|del(?:ete|eted)?:|drop(?:ped)?:|clean(?:ed|up)?:|(?:quit[ao](?:do)?|elimin[ao](?:do)?|retir[ao](?:do)?|depur[ao](?:do)?)(?::|\b))\s*",
+    re.IGNORECASE,
+)
+_REMOVED_STRIP_RE = re.compile(
+    r"^(?:rem(?:ove|oved)?(?:\([^)]*\))?:|del(?:ete|eted)?:|drop(?:ped)?:|clean(?:ed|up)?:|quitado:|eliminado:|retirado:)\s*",
     re.IGNORECASE,
 )
 _FIXED_PREFIX_RE = re.compile(
-    r"^(?:fix(?:\([^)]*\))?:|bugfix:|hotfix:|corrig[eo]|arregl[ao]|repar[ao]|solucion[ao]|resuelv[eo])\s*",
+    r"^(?:fix(?:\([^)]*\))?:|bugfix:|hotfix:|(?:corrig[eo]|corregido|arregl[ao](?:do)?|repar[ao](?:do)?|solucion[ao](?:do)?|resuelv[eo]|resuelto)(?::|\b))\s*",
+    re.IGNORECASE,
+)
+_FIXED_STRIP_RE = re.compile(
+    r"^(?:fix(?:\([^)]*\))?:|bugfix:|hotfix:|corregido:|arreglado:|reparado:|resuelto:)\s*",
+    re.IGNORECASE,
+)
+_IMPROVED_PREFIX_RE = re.compile(
+    r"^(?:perf(?:\([^)]*\))?:|refactor(?:\([^)]*\))?:|chore(?:\([^)]*\))?:|style(?:\([^)]*\))?:|update(?:\([^)]*\))?:|(?:mejor[ao](?:do)?|optimiz[ao](?:do)?|actualiz[ao](?:do)?)(?::|\b))\s*",
+    re.IGNORECASE,
+)
+_IMPROVED_STRIP_RE = re.compile(
+    r"^(?:perf(?:\([^)]*\))?:|refactor(?:\([^)]*\))?:|chore(?:\([^)]*\))?:|style(?:\([^)]*\))?:|update(?:\([^)]*\))?:|mejorado:|optimizado:|actualizado:)\s*",
     re.IGNORECASE,
 )
 
 _DIFF_FEATURE_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        ("search_apk_stores", "fetch_apk_app_details"),
+        "✨ **Añadido:** Comando `/apk` para buscar y descargar APK/XAPK desde Uptodown y APKPure con ficha y versiones anteriores",
+    ),
+    (
+        ("build_channel_download_keyboard", "format_channel_release_card"),
+        "🗑️ **Quitado:** Se eliminaron textos privados de `/ls`, retención de 48h y botones de borrado del canal público (solo quedan en tu chat)",
+    ),
+    (
+        ("clean_apk_version", "build_apk_filename"),
+        "🔧 **Corregido:** Nombres y versiones de APK limpios sin títulos repetidos ni guiones bajos dobles (`__`)",
+    ),
+    (
+        ("pending_prog_tasks", "_acquire_sessions"),
+        "🔧 **Corregido:** Cancelación MTProto limpia sin errores en bucle y uso de múltiples sockets en DC",
+    ),
+    (
+        ("POSTER_CARD_VF", "expected_len"),
+        "🔧 **Corregido:** Descarga completa de iconos y carátulas evitando imágenes cortadas o franjas verdes",
+    ),
     (
         ("upload_to_buzzheavier", "on_progress"),
         "✨ **Añadido:** Progreso en vivo al subir >2GB a Buzzheavier y GoFile",
@@ -310,7 +357,7 @@ def _extract_diff_highlights(diff_added_text: str) -> list[str]:
             if c_name not in added_cmds:
                 added_cmds.append(c_name)
     if added_cmds:
-        highlights.append(f"💬 Comandos actualizados: {', '.join(added_cmds[:8])}")
+        highlights.append(f"✨ **Añadido:** Comandos actualizados ({', '.join(added_cmds[:8])})")
 
     for tokens, desc in _DIFF_FEATURE_RULES:
         if all(tok in txt for tok in tokens):
@@ -344,16 +391,26 @@ def _format_commit_bullet(subj: str) -> str:
     clean_s = " ".join(subj.lstrip("-•* ").split()).strip()
     if not clean_s:
         return ""
+    if _REMOVED_PREFIX_RE.match(clean_s):
+        body = _REMOVED_STRIP_RE.sub("", clean_s, count=1).strip()
+        if body != clean_s and body:
+            return f"🗑️ **Quitado:** {body[:125]}"
+        return f"🗑️ {clean_s[:125]}"
     if _FIXED_PREFIX_RE.match(clean_s):
-        body = re.sub(r"^(?:fix(?:\([^)]*\))?:|bugfix:|hotfix:)\s*", "", clean_s, flags=re.IGNORECASE).strip()
+        body = _FIXED_STRIP_RE.sub("", clean_s, count=1).strip()
         if body != clean_s and body:
             return f"🔧 **Corregido:** {body[:125]}"
         return f"🔧 {clean_s[:125]}"
     if _ADDED_PREFIX_RE.match(clean_s):
-        body = re.sub(r"^(?:feat(?:\([^)]*\))?:|add:)\s*", "", clean_s, flags=re.IGNORECASE).strip()
+        body = _ADDED_STRIP_RE.sub("", clean_s, count=1).strip()
         if body != clean_s and body:
             return f"✨ **Añadido:** {body[:125]}"
         return f"✨ {clean_s[:125]}"
+    if _IMPROVED_PREFIX_RE.match(clean_s):
+        body = _IMPROVED_STRIP_RE.sub("", clean_s, count=1).strip()
+        if body != clean_s and body:
+            return f"♻️ **Mejorado:** {body[:125]}"
+        return f"♻️ {clean_s[:125]}"
     return f"📝 {clean_s[:125]}"
 
 
@@ -366,7 +423,7 @@ def summarize_update_changes(
     diff_added_text: str = "",
     commit_sha: str = "",
 ) -> str:
-    """Construye un resumen breve y claro con lo que se añadió o corrigió, sin listas extensas."""
+    """Construye un resumen breve y claro en español con lo que se añadió, quitó o corrigió."""
     lines: list[str] = []
     seen_lines: set[str] = set()
 
@@ -394,11 +451,11 @@ def summarize_update_changes(
         for s in subjects
         if s.lstrip("-•* ").strip() and not _NOISE_COMMIT_RE.match(s.lstrip("-•* ").strip())
     ]
-    for subj in meaningful_commits[:3]:
+    for subj in meaningful_commits[:4]:
         _add_bullet(_format_commit_bullet(subj))
 
     diff_hls = _extract_diff_highlights(diff_added_text)
-    for hl in diff_hls[:4]:
+    for hl in diff_hls[:5]:
         _add_bullet(hl)
         if len(lines) >= 6:
             break
@@ -414,9 +471,9 @@ def summarize_update_changes(
                     and not clean_ln.lower().startswith(("signed-off-by:", "co-authored-by:"))
                 ):
                     _add_bullet(_format_commit_bullet(clean_ln))
-                if len(lines) >= 3:
+                if len(lines) >= 4:
                     break
-            if len(lines) >= 3:
+            if len(lines) >= 4:
                 break
 
     # Si aún no hay resumen específico (ej. actualización vía ZIP o commit genérico), indicar áreas tocadas
@@ -436,20 +493,102 @@ def summarize_update_changes(
         _add_bullet(f"📌 Versión{sha_part}{count_part}{names_part}".strip())
 
     if not lines:
-        _add_bullet("🔧 Correcciones generales y sincronización desde GitHub")
+        _add_bullet("🔧 **Corregido:** Ajustes generales y sincronización desde GitHub")
 
     return "\n".join(lines[:7])
 
 
+def _strip_bullet_tag(line: str, pattern: re.Pattern[str]) -> str:
+    txt = line.lstrip("•-* ").strip()
+    txt = pattern.sub("", txt, count=1).strip()
+    return txt
+
+
 def format_update_channel_announcement(summary_text: str) -> str:
-    """Da formato claro y específico al aviso de actualización para el canal de resultados."""
-    body = (summary_text or "").strip() or "• 🔧 Sincronización de mantenimiento desde GitHub"
+    """Da formato visual, detallado y resumido en español al aviso de actualización para el canal."""
+    raw_lines = [ln.strip() for ln in (summary_text or "").splitlines() if ln.strip()]
+    if not raw_lines:
+        raw_lines = ["• 🔧 **Corregido:** Sincronización de mantenimiento desde GitHub"]
+
+    added: list[str] = []
+    removed: list[str] = []
+    fixed: list[str] = []
+    other: list[str] = []
+    meta_lines: list[str] = []
+
+    for ln in raw_lines:
+        clean = ln.lstrip("•-* ").strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        if clean.startswith("📌 Versión") or low.startswith("versión `") or "archivo(s)" in low:
+            meta_lines.append(_strip_bullet_tag(clean, re.compile(r"^📌\s*", re.IGNORECASE)))
+        elif "quitado:" in low or "eliminado:" in low or "retirado:" in low or clean.startswith("🗑️"):
+            removed.append(
+                _strip_bullet_tag(
+                    clean,
+                    re.compile(r"^(?:🗑️\s*)?(?:\*\*)?(?:Quitado|Eliminado|Retirado):?(?:\*\*)?\s*", re.IGNORECASE),
+                )
+            )
+        elif "corregido:" in low or "arreglado:" in low or clean.startswith("🔧"):
+            fixed.append(
+                _strip_bullet_tag(
+                    clean,
+                    re.compile(
+                        r"^(?:🔧\s*)?(?:\*\*)?(?:Corregido(?:\s*/\s*Añadido)?|Arreglado):?(?:\*\*)?\s*",
+                        re.IGNORECASE,
+                    ),
+                )
+            )
+        elif "añadido:" in low or clean.startswith("✨"):
+            added.append(
+                _strip_bullet_tag(
+                    clean,
+                    re.compile(r"^(?:✨\s*)?(?:\*\*)?Añadido:?(?:\*\*)?\s*", re.IGNORECASE),
+                )
+            )
+        elif clean.startswith(("♻️", "⚡", "📌", "📝", "💬")):
+            other.append(
+                _strip_bullet_tag(
+                    clean,
+                    re.compile(
+                        r"^(?:[♻️⚡📌📝💬]\s*)?(?:\*\*)?(?:Mejorado|Optimizado|Nota):?(?:\*\*)?\s*",
+                        re.IGNORECASE,
+                    ),
+                )
+            )
+        else:
+            other.append(clean)
+
+    def _render_tree_block(title: str, items: list[str]) -> list[str]:
+        clean_items = [it for it in items if it]
+        if not clean_items:
+            return []
+        block = [title]
+        for idx, it in enumerate(clean_items):
+            connector = "└" if idx == len(clean_items) - 1 else "├"
+            block.append(f"{connector} {it}")
+        return block
+
+    sections: list[str] = []
+    for title, bucket in (
+        ("✨ **Añadido**", added),
+        ("🔧 **Arreglado**", fixed),
+        ("🗑️ **Quitado / Limpiado**", removed),
+        ("♻️ **Mejoras / Módulos**", other),
+        ("📦 **Versión y archivos**", meta_lines),
+    ):
+        blk = _render_tree_block(title, bucket)
+        if blk:
+            sections.append("\n".join(blk))
+
+    body = "\n\n".join(sections) if sections else "• 🔧 Sincronización de mantenimiento desde GitHub"
     return (
-        "🆕 **Bot Actualizado**\n"
+        "🚀 **Bot Actualizado · Novedades**\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"{body}\n\n"
-        "*(Bot reiniciado y operativo.)*"
-    )
+        "🟢 *Bot reiniciado y 100% operativo.*"
+    )[:3950]
 
 
 async def get_current_git_sha(repo_root: Path, app_dir: Path | None = None) -> str:

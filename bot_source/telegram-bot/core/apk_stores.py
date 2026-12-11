@@ -215,6 +215,64 @@ def normalize_package_type(raw_type: str = "", url_or_name: str = "") -> str:
     return "APK"
 
 
+def _is_probable_banner_or_screenshot_url(url: str) -> bool:
+    low = (url or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "/screen/",
+            "/screens/",
+            "/screenshot",
+            "feature-graphic",
+            "feature_graphic",
+            "/banner",
+            "_banner",
+        )
+    )
+
+
+def _is_probable_app_icon_url(url: str) -> bool:
+    low = (url or "").lower()
+    if not low or _is_probable_banner_or_screenshot_url(low):
+        return False
+    return "/icon/" in low or "/icons/" in low or "app-icon" in low or "icon." in low
+
+
+def clean_apk_version(version: str, title: str = "") -> str:
+    """Elimina prefijos repetidos del nombre de la app y 'v' duplicadas en la versión."""
+    ver = _clean_text(version)
+    if not ver:
+        return ""
+    ver = re.sub(r"^(?:versión|version|ver\.?|v)\s*", "", ver, flags=re.IGNORECASE).strip()
+
+    clean_title = _clean_text(title)
+    if clean_title:
+        title_words = [w for w in re.split(r"[\W_]+", clean_title) if w]
+        if title_words:
+            pattern = r"^\s*" + r"[\W_]*".join(re.escape(w) for w in title_words) + r"[\W_]*"
+            stripped = re.sub(pattern, "", ver, flags=re.IGNORECASE).strip()
+            if stripped and any(ch.isdigit() for ch in stripped):
+                ver = stripped
+            elif len(title_words[0]) >= 3:
+                m_first = re.match(
+                    rf"^{re.escape(title_words[0])}[\W_]+(\d[\w.\-+]*.*)$",
+                    ver,
+                    flags=re.IGNORECASE,
+                )
+                if m_first:
+                    ver = m_first.group(1).strip()
+
+    m_lead = re.match(
+        r"^[a-zA-ZÀ-ÿ][a-zA-ZÀ-ÿ0-9\s:®™©\-_.]{1,48}?\s+(\d+(?:\.\d+)+[\w.\-+]*)$",
+        ver,
+    )
+    if m_lead:
+        ver = m_lead.group(1).strip()
+
+    ver = re.sub(r"^(?:versión|version|ver\.?|v)\s*", "", ver, flags=re.IGNORECASE).strip()
+    return ver
+
+
 def build_apk_filename(
     title: str,
     version: str = "",
@@ -232,16 +290,20 @@ def build_apk_filename(
         if base_title.lower().endswith(ext):
             base_title = base_title[: -len(ext)].strip()
             break
+    base_title = re.sub(r"[®™©]+", "", base_title)
+    base_title = re.sub(r"[:/\\|]+", " ", base_title)
+    base_title = " ".join(base_title.split()).strip(" ._-") or "aplicacion"
     parts = [base_title]
-    ver = _clean_text(version).lstrip("vV")
+    ver = clean_apk_version(version, base_title)
     if ver and ver.lower() not in base_title.lower():
         parts.append(f"v{ver}")
     pkg = _clean_text(package_id)
     if pkg and "." in pkg and pkg.lower() not in base_title.lower():
         parts.append(f"[{pkg}]")
     joined = " ".join(parts)
-    safe = "".join(c if (c.isalnum() or c in " -_.()[]") else "_" for c in joined).strip(" .")
-    safe = " ".join(safe.split())[:150].strip(" .")
+    safe = "".join(c if (c.isalnum() or c in " -_.()[]") else " " for c in joined)
+    safe = re.sub(r"_+", "_", safe)
+    safe = " ".join(safe.split()).strip(" ._")[:150].strip(" ._")
     if not safe:
         safe = "aplicacion"
     return f"{safe}{pkg_ext}"
@@ -519,6 +581,7 @@ class _UptodownAppParser(HTMLParser):
         self.updated_at = ""
         self.rating = ""
         self.icon_url = ""
+        self._og_icon_url = ""
         self.overview = ""
         self.latest_download_page = ""
         self.app_code = ""
@@ -554,8 +617,8 @@ class _UptodownAppParser(HTMLParser):
         if tag == "meta":
             prop = (amap.get("property") or amap.get("name") or "").lower()
             content = (amap.get("content") or "").strip()
-            if prop in {"og:image", "twitter:image"} and content and not self.icon_url:
-                self.icon_url = _clean_url(content, self.base_url)
+            if prop in {"og:image", "twitter:image"} and content and not self._og_icon_url:
+                self._og_icon_url = _clean_url(content, self.base_url)
             elif prop == "description" and content and not self.overview:
                 self.overview = _clean_text(content)
 
@@ -571,12 +634,20 @@ class _UptodownAppParser(HTMLParser):
             if not self.developer:
                 self._in_author = True
                 self._author_buf.clear()
-        elif tag == "img" and (
-            amap.get("itemprop") == "image" or "icon" in cls.lower() or eid == "detail-app-icon"
-        ):
-            src = amap.get("data-src") or amap.get("src") or ""
-            if src and not src.startswith("data:"):
-                self.icon_url = _clean_url(src, self.base_url)
+        elif tag == "img":
+            src = amap.get("data-original") or amap.get("data-src") or amap.get("src") or ""
+            cleaned_src = _clean_url(src, self.base_url) if src and not src.startswith("data:") else ""
+            if cleaned_src and not _is_probable_banner_or_screenshot_url(cleaned_src):
+                is_icon_attr = (
+                    eid == "detail-app-icon"
+                    or "app-icon" in cls_tokens
+                    or "icon" in cls_tokens
+                    or "icon" in eid
+                    or _is_probable_app_icon_url(cleaned_src)
+                    or (amap.get("itemprop") == "image" and "/icon/" in cleaned_src.lower())
+                )
+                if is_icon_attr and (not self.icon_url or _is_probable_app_icon_url(cleaned_src)):
+                    self.icon_url = cleaned_src
         elif tag == "div" and ("text-description" in cls_tokens or eid == "detail-description"):
             self._in_desc = True
             self._desc_depth = 1
@@ -910,7 +981,10 @@ async def fetch_uptodown_details(url: str) -> ApkAppDetails | None:
             for entry in raw_list[:24]:
                 if not isinstance(entry, dict):
                     continue
-                ver_lbl = _clean_text(str(entry.get("version") or entry.get("versionName") or ""))
+                ver_lbl = clean_apk_version(
+                    str(entry.get("version") or entry.get("versionName") or ""),
+                    parser.title,
+                )
                 ver_url = _clean_url(
                     str(entry.get("versionURL") or entry.get("url") or entry.get("downloadURL") or ""),
                     app_url,
@@ -937,29 +1011,34 @@ async def fetch_uptodown_details(url: str) -> ApkAppDetails | None:
         if ver_html:
             vp = _UptodownVersionsParser(app_url)
             vp.feed(ver_html)
+            for v_opt in vp.versions:
+                v_opt.version = clean_apk_version(v_opt.version, parser.title) or v_opt.version
             versions = vp.versions[:24]
 
+    cleaned_title = parser.title or urlparse(app_url).netloc.split(".")[0].replace("-", " ").title()
+    cleaned_ver = clean_apk_version(parser.version, cleaned_title)
     if versions:
         parser.package_type = versions[0].package_type or parser.package_type
-        if not parser.version:
-            parser.version = versions[0].version
+        if not cleaned_ver:
+            cleaned_ver = clean_apk_version(versions[0].version, cleaned_title)
         if not parser.size_text and versions[0].size_text:
             parser.size_text = versions[0].size_text
 
+    chosen_icon = parser.icon_url or parser._og_icon_url
     details = ApkAppDetails(
         store="uptodown",
-        title=parser.title or urlparse(app_url).netloc.split(".")[0].replace("-", " ").title(),
+        title=cleaned_title,
         url=app_url,
         package_id=parser.package_id,
         developer=parser.developer,
-        version=parser.version,
+        version=cleaned_ver,
         size_text=parser.size_text,
         size_bytes=_parse_size_to_bytes(parser.size_text),
         package_type=parser.package_type,
         android_req=parser.android_req,
         updated_at=parser.updated_at,
         rating=parser.rating,
-        icon_url=parser.icon_url,
+        icon_url=chosen_icon,
         overview=parser.overview,
         latest_download_page=latest_dl,
         versions=versions,
@@ -1171,6 +1250,7 @@ class _APKPureAppParser(HTMLParser):
         self.android_req = ""
         self.rating = ""
         self.icon_url = ""
+        self._og_icon_url = ""
         self.overview = ""
         self.latest_download_page = ""
         self.versions: list[ApkVersionOption] = []
@@ -1189,6 +1269,8 @@ class _APKPureAppParser(HTMLParser):
         self._ver_item_depth = 0
         self._in_dl_anchor = False
         self._dl_anchor_buf: list[str] = []
+        self._in_icon_box = False
+        self._icon_box_depth = 0
         self._vi_url = ""
         self._vi_ver = ""
         self._vi_type = "APK"
@@ -1204,10 +1286,23 @@ class _APKPureAppParser(HTMLParser):
         if tag == "meta":
             prop = (amap.get("property") or amap.get("name") or "").lower()
             content = (amap.get("content") or "").strip()
-            if prop in {"og:image", "twitter:image"} and content and not self.icon_url:
-                self.icon_url = _clean_url(content, self.base_url)
+            if prop in {"og:image", "twitter:image"} and content and not self._og_icon_url:
+                self._og_icon_url = _clean_url(content, self.base_url)
             elif prop == "description" and content and not self.overview:
                 self.overview = _clean_text(content)
+
+        if tag == "div" and ("icon" in cls_tokens or "app-icon" in cls_tokens or "apk_info_icon" in cls_tokens):
+            self._in_icon_box = True
+            self._icon_box_depth = 1
+        elif self._in_icon_box and tag == "div":
+            self._icon_box_depth += 1
+
+        if tag == "img":
+            src = amap.get("data-original") or amap.get("data-src") or amap.get("src") or ""
+            cleaned_src = _clean_url(src, self.base_url) if src and not src.startswith("data:") else ""
+            if cleaned_src and not _is_probable_banner_or_screenshot_url(cleaned_src):
+                if (self._in_icon_box or "icon" in cls_tokens or _is_probable_app_icon_url(cleaned_src)) and not self.icon_url:
+                    self.icon_url = cleaned_src
 
         if tag == "h1" and not self.title:
             self._in_h1 = True
@@ -1302,6 +1397,10 @@ class _APKPureAppParser(HTMLParser):
             d = _clean_text("".join(self._dev_buf))
             if d and not self.developer:
                 self.developer = d
+        elif self._in_icon_box and tag == "div":
+            self._icon_box_depth -= 1
+            if self._icon_box_depth <= 0:
+                self._in_icon_box = False
         elif self._in_desc and tag == "div":
             self._desc_depth -= 1
             if self._desc_depth <= 0:
@@ -1480,27 +1579,32 @@ async def fetch_apkpure_details(url: str) -> ApkAppDetails | None:
             )
         )
 
+    cleaned_title = parser.title or pkg_id or "APKPure App"
+    for v_opt in parser.versions:
+        v_opt.version = clean_apk_version(v_opt.version, cleaned_title) or v_opt.version
+
+    cleaned_ver = clean_apk_version(parser.version, cleaned_title)
     if parser.versions:
         parser.package_type = parser.versions[0].package_type or parser.package_type
-        if not parser.version:
-            parser.version = parser.versions[0].version
+        if not cleaned_ver:
+            cleaned_ver = clean_apk_version(parser.versions[0].version, cleaned_title)
         if not parser.size_text:
             parser.size_text = parser.versions[0].size_text
 
     latest_dl = parser.latest_download_page or f"{val_u}/download"
     details = ApkAppDetails(
         store="apkpure",
-        title=parser.title or pkg_id or "APKPure App",
+        title=cleaned_title,
         url=val_u,
         package_id=pkg_id,
         developer=parser.developer,
-        version=parser.version,
+        version=cleaned_ver,
         size_text=parser.size_text,
         size_bytes=_parse_size_to_bytes(parser.size_text),
         package_type=parser.package_type,
         android_req=parser.android_req,
         rating=parser.rating,
-        icon_url=parser.icon_url,
+        icon_url=parser.icon_url or parser._og_icon_url,
         overview=parser.overview,
         latest_download_page=latest_dl,
         versions=parser.versions[:24],

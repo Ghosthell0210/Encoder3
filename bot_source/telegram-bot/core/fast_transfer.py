@@ -147,28 +147,43 @@ class FastTransferPool:
 
             sessions: list[Session] = list(live_existing)
             base_session: Any = live_existing[0] if live_existing else None
+            auth_source: Any = base_session
             if base_session is None:
-                try:
-                    if hasattr(target_client, "get_media_session"):
-                        base_session = await target_client.get_media_session(dc_id)
-                except Exception as exc:
-                    logger.warning("No se pudo obtener media_session en DC %s: %s", dc_id, exc)
-                    base_session = None
+                media_map = getattr(target_client, "media_sessions", None)
+                if isinstance(media_map, dict):
+                    cand = media_map.get(int(dc_id))
+                    if _is_session_alive(cand):
+                        base_session = cand
+                if base_session is None:
+                    try:
+                        if hasattr(target_client, "get_media_session"):
+                            base_session = await target_client.get_media_session(dc_id)
+                    except Exception as exc:
+                        logger.warning("No se pudo obtener media_session en DC %s: %s", dc_id, exc)
+                        base_session = None
                 if _is_session_alive(base_session):
                     sessions.append(base_session)
+                    auth_source = base_session
 
-            if base_session is not None:
+            if auth_source is None:
+                main_sess = getattr(target_client, "session", None)
+                main_dc = getattr(main_sess, "dc_id", None)
+                if main_sess is not None and _is_session_alive(main_sess) and (main_dc is None or int(main_dc) == int(dc_id)):
+                    auth_source = main_sess
+
+            if auth_source is not None:
                 # Abre múltiples sockets TCP MTProto independientes hacia el DC de medios
                 # para multiplicar la velocidad frente a un único socket compartido.
-                auth_key = getattr(base_session, "auth_key", None)
-                if (
+                auth_key = getattr(auth_source, "auth_key", None)
+                can_spawn = (
                     isinstance(auth_key, (bytes, bytearray))
                     and len(auth_key) > 0
                     and callable(getattr(Session, "start", None))
                     and callable(getattr(Session, "invoke", None))
-                    and type(base_session) is Session
-                ):
-                    test_mode = getattr(base_session, "test_mode", None)
+                    and (isinstance(auth_source, Session) or callable(getattr(auth_source, "invoke", None)))
+                )
+                if can_spawn:
+                    test_mode = getattr(auth_source, "test_mode", None)
                     if test_mode is None and hasattr(target_client, "storage"):
                         with contextlib.suppress(Exception):
                             test_mode = await target_client.storage.test_mode()
@@ -402,12 +417,16 @@ class FastTransferPool:
         last_prog_ts = 0.0
         last_reported_bytes = -1
         prog_task: asyncio.Task[None] | None = None
+        pending_prog_tasks: set[asyncio.Task[None]] = set()
         io_lock = threading.Lock()
         has_pread = hasattr(os, "pread")
 
         # Sesiones dedicadas al DC de medios para no bloquear mensajes/progreso en la sesión principal
         media_sessions: list[Any] = []
         sess_dc = getattr(getattr(active_client, "session", None), "dc_id", None)
+        if not (isinstance(sess_dc, int) and sess_dc > 0) and hasattr(active_client, "storage"):
+            with contextlib.suppress(Exception):
+                sess_dc = await active_client.storage.dc_id()
         if isinstance(sess_dc, int) and sess_dc > 0:
             media_sessions = await self._acquire_sessions(sess_dc, active_client)
 
@@ -452,9 +471,17 @@ class FastTransferPool:
                 fp.seek(offset)
                 return fp.read(part_size)
 
+        def _consume_prog_task(task_obj: asyncio.Task[None]) -> None:
+            pending_prog_tasks.discard(task_obj)
+            if not task_obj.cancelled():
+                with contextlib.suppress(BaseException):
+                    task_obj.exception()
+
         def _schedule_progress(force: bool = False) -> None:
             nonlocal last_prog_ts, last_reported_bytes, prog_task
             if not on_progress:
+                return
+            if cancel_event and cancel_event.is_set():
                 return
             now = time.monotonic()
             if not force and (now - last_prog_ts) < _PROGRESS_MIN_INTERVAL_SEC and uploaded < total_size:
@@ -467,7 +494,10 @@ class FastTransferPool:
             last_prog_ts = now
             last_reported_bytes = uploaded
             cur_up = min(uploaded, total_size)
-            prog_task = asyncio.create_task(on_progress(cur_up, total_size))
+            task = asyncio.create_task(on_progress(cur_up, total_size))
+            pending_prog_tasks.add(task)
+            task.add_done_callback(_consume_prog_task)
+            prog_task = task
 
         def _pick_slot(allow_fallback: bool, tried_ids: set[int]) -> _SocketSlot:
             nonlocal rr_cursor
@@ -628,10 +658,9 @@ class FastTransferPool:
 
         try:
             await asyncio.gather(*(_worker_loop() for _ in range(worker_count)))
-            if prog_task is not None and not prog_task.done():
-                with contextlib.suppress(Exception):
-                    await prog_task
-            if on_progress and last_reported_bytes < total_size:
+            if pending_prog_tasks:
+                await asyncio.gather(*list(pending_prog_tasks), return_exceptions=True)
+            if on_progress and last_reported_bytes < total_size and not (cancel_event and cancel_event.is_set()):
                 with contextlib.suppress(Exception):
                     await on_progress(total_size, total_size)
             if total_size >= 4 * 1024 * 1024:
@@ -648,8 +677,11 @@ class FastTransferPool:
                 return InputFileBig(id=file_id, parts=part_count, name=file_path.name)
             return InputFile(id=file_id, parts=part_count, name=file_path.name, md5_checksum="")
         except asyncio.CancelledError:
-            if prog_task is not None and not prog_task.done():
-                prog_task.cancel()
+            for pt in list(pending_prog_tasks):
+                if not pt.done():
+                    pt.cancel()
+            if pending_prog_tasks:
+                await asyncio.gather(*list(pending_prog_tasks), return_exceptions=True)
             raise
         except Exception as exc:
             logger.warning(
@@ -658,8 +690,11 @@ class FastTransferPool:
                 exc,
                 exc_info=True,
             )
-            if prog_task is not None and not prog_task.done():
-                prog_task.cancel()
+            for pt in list(pending_prog_tasks):
+                if not pt.done():
+                    pt.cancel()
+            if pending_prog_tasks:
+                await asyncio.gather(*list(pending_prog_tasks), return_exceptions=True)
             if hasattr(active_client, "save_file"):
                 return await active_client.save_file(
                     str(file_path),
@@ -667,6 +702,11 @@ class FastTransferPool:
                 )
             raise
         finally:
+            for pt in list(pending_prog_tasks):
+                if not pt.done():
+                    pt.cancel()
+            if pending_prog_tasks:
+                await asyncio.gather(*list(pending_prog_tasks), return_exceptions=True)
             dead_extras = [
                 s.invoker for s in slots
                 if s.dead and s.is_primary and s.invoker is not active_client
@@ -777,6 +817,11 @@ def _wrap_hydro_cb(
 ):
     loop = asyncio.get_running_loop()
 
+    def _consume_fut(fut: Any) -> None:
+        if not fut.cancelled():
+            with contextlib.suppress(BaseException):
+                fut.exception()
+
     async def _progress(current: int, total: int) -> None:
         if cancel_event and cancel_event.is_set():
             raise asyncio.CancelledError()
@@ -787,6 +832,7 @@ def _wrap_hydro_cb(
         if cancel_event and cancel_event.is_set():
             raise asyncio.CancelledError()
         if cb:
-            asyncio.run_coroutine_threadsafe(_progress(current, total), loop)
+            fut = asyncio.run_coroutine_threadsafe(_progress(current, total), loop)
+            fut.add_done_callback(_consume_fut)
 
     return _sync_bridge

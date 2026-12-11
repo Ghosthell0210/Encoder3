@@ -1005,6 +1005,61 @@ def build_workspace_saved_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
+def build_channel_download_keyboard(
+    *,
+    download_url: str = "",
+    stream_url: str = "",
+    package_type: str = "",
+    size_bytes: int = 0,
+    is_video: bool = False,
+) -> InlineKeyboardMarkup | None:
+    """Teclado limpio para canales públicos (solo botones públicos de descarga/reproducción, sin /ls ni borrado)."""
+    row: list[InlineKeyboardButton] = []
+    sz_tag = f" · {human_size(size_bytes)}" if size_bytes > 0 else ""
+    fmt_tag = (package_type or "").strip().upper()
+    if is_video and _is_telegram_button_url(stream_url):
+        row.append(InlineKeyboardButton("🌐 Ver Online", url=stream_url))
+    dl_target = download_url or (stream_url if not is_video else "")
+    if _is_telegram_button_url(dl_target):
+        dl_lbl = f"📥 Descargar {fmt_tag}{sz_tag}".strip() if fmt_tag else f"📥 Descargar{sz_tag}"
+        row.append(InlineKeyboardButton(dl_lbl[:52], url=dl_target))
+    if not row:
+        return None
+    return InlineKeyboardMarkup([row])
+
+
+def format_channel_release_card(
+    *,
+    caption: str = "",
+    filename: str = "",
+    size_bytes: int = 0,
+    download_url: str = "",
+    stream_url: str = "",
+    package_type: str = "",
+    is_video: bool = False,
+    has_button: bool = False,
+) -> str:
+    """Tarjeta limpia de lanzamiento para /canal (sin texto interno de /ls ni retención)."""
+    lines: list[str] = []
+    clean_cap = (caption or "").strip()
+    if clean_cap:
+        lines.append(clean_cap)
+    elif filename:
+        lines.append(f"📦 **{safe_code_words(filename, 110)}**")
+        if size_bytes > 0:
+            lines.append(f"• **Peso:** `{human_size(size_bytes)}`")
+
+    dl_target = download_url or stream_url
+    if not has_button and dl_target:
+        fmt_lbl = (package_type or "archivo").strip().upper() if package_type else "archivo"
+        if is_video and stream_url and download_url and download_url != stream_url:
+            lines.append(f"🌐 [Ver Online]({stream_url}) · 📥 [Descargar ({human_size(size_bytes)})]({download_url})")
+        else:
+            sz_txt = f" ({human_size(size_bytes)})" if size_bytes > 0 else ""
+            lines.append(f"📥 [Descargar {fmt_lbl}{sz_txt}]({dl_target})")
+    return "\n".join(lines)[:4000]
+
+
 def format_workspace_saved_card(
     filename: str,
     size_bytes: int,
@@ -1019,7 +1074,7 @@ def format_workspace_saved_card(
     lines = [
         title_prefix,
         f"`{DIVIDER}`",
-        f"├ **Archivo:** `{safe_code(filename, 64)}`",
+        f"├ **Archivo:** `{safe_code_words(filename, 110)}`",
         f"├ **Tamaño:** `{human_size(size_bytes)}`",
         f"├ **Retención:** `{hrs} horas` *(o borra al instante con 🗑️)*",
     ]
@@ -1619,6 +1674,15 @@ def build_compucali_catalog_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
+def _clean_apk_ver_display(version: object, title: object = "") -> str:
+    try:
+        from core.apk_stores import clean_apk_version
+
+        return clean_apk_version(str(version or ""), str(title or ""))
+    except Exception:
+        return str(version or "").strip().lstrip("vV")
+
+
 def format_apk_ficha_caption(
     details: Any,
     extra_lines: list[str] | None = None,
@@ -1626,9 +1690,10 @@ def format_apk_ficha_caption(
     """Construye la ficha completa de una app Android (Uptodown / APKPure)."""
     store = str(getattr(details, "store", "") or "").lower()
     store_badge = "🟢 Uptodown" if store == "uptodown" else ("🔵 APKPure" if store == "apkpure" else "🏪 APK Store")
-    title = safe_code_words(getattr(details, "title", "") or "Aplicación Android", 84, fallback="Aplicación Android")
+    raw_title = str(getattr(details, "title", "") or "Aplicación Android")
+    title = safe_code_words(raw_title, 84, fallback="Aplicación Android")
     pkg_id = safe_code(getattr(details, "package_id", "") or "", 72, fallback="")
-    version = safe_code(getattr(details, "version", "") or "", 40, fallback="")
+    version = safe_code(_clean_apk_ver_display(getattr(details, "version", ""), raw_title), 40, fallback="")
     pkg_type = safe_code(getattr(details, "package_type", "") or "APK", 12, fallback="APK").upper()
     size_txt = str(getattr(details, "size_text", "") or "").strip()
     size_bytes = int(getattr(details, "size_bytes", 0) or 0)
@@ -1743,7 +1808,7 @@ def build_apk_details_keyboard(
 ) -> InlineKeyboardMarkup:
     """Teclado de ficha APK: última versión, historial de versiones y guardar en /ls."""
     pkg_type = str(getattr(details, "package_type", "APK") or "APK").upper()
-    ver = str(getattr(details, "version", "") or "").strip()
+    ver = _clean_apk_ver_display(getattr(details, "version", ""), getattr(details, "title", ""))
     ver_tag = f" v{ver}" if ver else " (Última)"
     versions = list(getattr(details, "versions", []) or [])
 
@@ -1799,7 +1864,7 @@ def build_apk_versions_keyboard(
     ]
     for offset, opt in enumerate(slice_vers):
         abs_idx = start + offset
-        ver = str(getattr(opt, "version", "") or f"#{abs_idx + 1}").strip()
+        ver = _clean_apk_ver_display(getattr(opt, "version", "")) or f"#{abs_idx + 1}"
         ptype = str(getattr(opt, "package_type", "APK") or "APK").upper()
         sz = str(getattr(opt, "size_text", "") or "").strip()
         dt = str(getattr(opt, "date_text", "") or "").strip()

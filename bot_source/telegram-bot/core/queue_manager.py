@@ -70,10 +70,12 @@ from core.ui_helpers import (
     ProgressUpdater,
     TransferProgressTracker,
     build_archive_password_keyboard,
+    build_channel_download_keyboard,
     build_job_cancel_keyboard,
     build_live_recording_keyboard,
     build_secondary_server_retry_keyboard,
     build_workspace_saved_keyboard,
+    format_channel_release_card,
     format_progress_card,
     format_workspace_saved_card,
     human_duration,
@@ -226,16 +228,17 @@ async def _download_poster_thumb(
     *,
     for_photo_card: bool = False,
 ) -> Path | None:
-    """Descarga una carátula remota y la normaliza a JPEG <=320x320 (o HD si es tarjeta) en yuvj420p."""
+    """Descarga una carátula completa hasta EOF y la normaliza sin errores de decodificación."""
     clean_u = (poster_url or "").strip()
     if not clean_u.startswith(("http://", "https://")):
         return None
+    raw_path = dest_path.with_suffix(".raw_img")
     try:
         import aiohttp
 
         safe_u = _validate_external_url(clean_u)
-        raw_path = dest_path.with_suffix(".raw_img")
-        timeout = aiohttp.ClientTimeout(total=12)
+        max_img_bytes = 8 * 1024 * 1024
+        timeout = aiohttp.ClientTimeout(total=20, sock_read=10)
         async with aiohttp.ClientSession(timeout=timeout) as sess:
             async with sess.get(
                 safe_u,
@@ -247,8 +250,22 @@ async def _download_poster_thumb(
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if ctype and not ctype.startswith("image/"):
                     return None
-                data = await resp.content.read(5 * 1024 * 1024)
-                if not data or len(data) < 256:
+                clen_raw = resp.headers.get("Content-Length") or ""
+                expected_len = int(clen_raw) if clen_raw.isdigit() else 0
+                if expected_len > max_img_bytes:
+                    return None
+                chunks: list[bytes] = []
+                total_read = 0
+                while True:
+                    chunk = await resp.content.read(65536)
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if total_read > max_img_bytes:
+                        return None
+                    chunks.append(chunk)
+                data = b"".join(chunks)
+                if len(data) < 256 or (expected_len > 0 and len(data) < expected_len):
                     return None
                 raw_path.write_bytes(data)
 
@@ -259,6 +276,7 @@ async def _download_poster_thumb(
             "-y",
             "-v",
             "error",
+            "-xerror",
             "-i",
             str(raw_path),
             "-vf",
@@ -271,7 +289,11 @@ async def _download_poster_thumb(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        await asyncio.wait_for(proc.communicate(), timeout=15)
+        _out, err_bytes = await asyncio.wait_for(proc.communicate(), timeout=15)
+        err_txt = (err_bytes or b"").decode("utf-8", "ignore").lower()
+        if any(tok in err_txt for tok in ("corrupt", "truncated", "premature end", "invalid data")):
+            dest_path.unlink(missing_ok=True)
+            return None
         if not for_photo_card and proc.returncode == 0 and dest_path.is_file() and dest_path.stat().st_size > 195 * 1024:
             # Telegram rechaza o degrada miniaturas de video > 200 KB
             proc2 = await asyncio.create_subprocess_exec(
@@ -279,6 +301,7 @@ async def _download_poster_thumb(
                 "-y",
                 "-v",
                 "error",
+                "-xerror",
                 "-i",
                 str(raw_path),
                 "-vf",
@@ -293,12 +316,15 @@ async def _download_poster_thumb(
             )
             await asyncio.wait_for(proc2.communicate(), timeout=15)
             proc = proc2
-        raw_path.unlink(missing_ok=True)
         if proc.returncode == 0 and dest_path.is_file() and dest_path.stat().st_size > 0:
             return dest_path
         dest_path.unlink(missing_ok=True)
     except Exception as exc:
         logger.debug("No se pudo descargar/normalizar carátula %s: %s", clean_u[:80], exc)
+        dest_path.unlink(missing_ok=True)
+    finally:
+        with contextlib.suppress(OSError):
+            raw_path.unlink(missing_ok=True)
     return None
 
 
@@ -341,12 +367,18 @@ def _build_delivery_caption(
     )
     if is_apk_job:
         app_title = title_raw or Path(job.filename).stem or "Aplicación Android"
+        try:
+            from core.apk_stores import clean_apk_version
+
+            apk_ver = clean_apk_version(apk_ver, app_title)
+        except Exception:
+            apk_ver = apk_ver.lstrip("vV")
         ver_tag = f" (v{safe_code(apk_ver, 24)})" if (apk_ver and apk_ver.lower() not in app_title.lower()) else ""
         lines = [f"📱 **{safe_code_words(app_title, 78)}{ver_tag}**"]
-        if job.filename:
-            lines.append(f"• **Archivo:** `{safe_code_words(job.filename, 90)}`")
         if apk_pkg:
             lines.append(f"• **Paquete:** `{safe_code(apk_pkg, 68)}`")
+        elif job.filename:
+            lines.append(f"• **Archivo:** `{safe_code_words(job.filename, 110)}`")
         fmt_eff = apk_fmt or output_path.suffix.lstrip(".").upper() or "APK"
         fmt_line = f"• **Formato:** `{fmt_eff}`"
         if apk_android:
@@ -1134,7 +1166,7 @@ class QueueManager:
                     )
 
             if idx == 1 and poster_card_path is not None and poster_card_path.is_file():
-                part_caption = f"📦 **Archivo:** `{safe_code_words(part_path.name, 70)}`"
+                part_caption = f"📦 **Archivo:** `{safe_code_words(part_path.name, 110)}`"
                 if total_parts_cnt > 1:
                     part_caption += f"\n📦 **Parte:** `{part_num}/{total_parts_cnt}`"
             else:
@@ -1217,6 +1249,10 @@ class QueueManager:
                                 )
                                 sent_fast = True
                             except (JobCancelledError, FloodWait):
+                                raise
+                            except asyncio.CancelledError:
+                                if job.cancel_event.is_set():
+                                    raise JobCancelledError("Subida cancelada.")
                                 raise
                             except BadRequest as fast_br:
                                 err_fast_up = str(fast_br).upper()
@@ -1352,21 +1388,54 @@ class QueueManager:
                         cancel_event=job.cancel_event,
                     )
 
-                msg_txt = (
-                    f"🔗 **Enlace de Descarga ({safe_code(uploader_pref, 24)})**\n"
-                    f"`{DIVIDER}`\n"
-                    f"{part_caption}\n\n"
-                    f"🌐 **URL:** {link}"
+                ch_fmt = str((job.media_meta or {}).get("apk_format") or part_path.suffix.lstrip(".")).upper()
+                ch_is_vid = bool(is_video_file(part_path))
+                ch_kb = build_channel_download_keyboard(
+                    download_url=link,
+                    stream_url=link if ch_is_vid else "",
+                    package_type=ch_fmt if not ch_is_vid else "",
+                    size_bytes=part_size,
+                    is_video=ch_is_vid,
                 )
+                if dest_chat_id != job.chat_id:
+                    msg_txt = format_channel_release_card(
+                        caption=part_caption,
+                        filename=part_path.name,
+                        size_bytes=part_size,
+                        download_url=link,
+                        stream_url=link if ch_is_vid else "",
+                        package_type=ch_fmt if not ch_is_vid else "",
+                        is_video=ch_is_vid,
+                        has_button=ch_kb is not None,
+                    )
+                else:
+                    msg_txt = (
+                        f"🔗 **Enlace de Descarga ({safe_code(uploader_pref, 24)})**\n"
+                        f"`{DIVIDER}`\n"
+                        f"{part_caption}\n\n"
+                        f"🌐 **URL:** {link}"
+                    )
                 try:
-                    await safe_send_message(self.client, dest_chat_id, msg_txt, disable_web_page_preview=True)
+                    await safe_send_message(
+                        self.client,
+                        dest_chat_id,
+                        msg_txt,
+                        reply_markup=ch_kb,
+                        disable_web_page_preview=True,
+                    )
                 except BadRequest as br:
                     if dest_chat_id != job.chat_id and any(
                         k in str(br).upper()
                         for k in ("USER_IS_BOT", "PEER_ID_INVALID", "CHAT_WRITE_FORBIDDEN", "CHANNEL_PRIVATE", "CHAT_ID_INVALID")
                     ):
                         await _fallback_to_origin(str(br))
-                        await safe_send_message(self.client, dest_chat_id, msg_txt, disable_web_page_preview=True)
+                        await safe_send_message(
+                            self.client,
+                            dest_chat_id,
+                            msg_txt,
+                            reply_markup=ch_kb,
+                            disable_web_page_preview=True,
+                        )
                     else:
                         raise
 
@@ -2144,25 +2213,65 @@ class QueueManager:
                             logger.debug("No se pudo generar enlace HTTP directo para /ls: %s", link_exc)
 
                     vid_flag = bool(is_video_file(saved_path))
+                    pkg_fmt_lbl = str((job.media_meta or {}).get("apk_format") or saved_path.suffix.lstrip(".")).upper()
                     dest_chat_id, _dest_title = await self._resolve_destination_chat(job)
-                    if dest_chat_id != job.chat_id and job.poster_url:
-                        card_path = await _download_poster_thumb(
-                            job.poster_url,
-                            job_dir / "poster_card.jpg",
-                            for_photo_card=True,
-                        )
-                        if card_path is not None and card_path.is_file():
-                            send_client_photo = (
-                                self.user_session.client
-                                if (self.user_session.is_connected and self.user_session.client)
-                                else self.client
+                    channel_kb = build_channel_download_keyboard(
+                        download_url=dl_url,
+                        stream_url=stream_url,
+                        package_type=pkg_fmt_lbl if not vid_flag else "",
+                        size_bytes=out_size,
+                        is_video=vid_flag,
+                    )
+                    if dest_chat_id != job.chat_id:
+                        photo_sent = False
+                        if job.poster_url:
+                            card_path = await _download_poster_thumb(
+                                job.poster_url,
+                                job_dir / "poster_card.jpg",
+                                for_photo_card=True,
                             )
-                            with contextlib.suppress(Exception):
-                                await send_client_photo.send_photo(
-                                    chat_id=dest_chat_id,
-                                    photo=str(card_path),
-                                    caption=caption[:1020],
+                            if card_path is not None and card_path.is_file():
+                                send_client_photo = (
+                                    self.user_session.client
+                                    if (self.user_session.is_connected and self.user_session.client)
+                                    else self.client
                                 )
+                                try:
+                                    await send_client_photo.send_photo(
+                                        chat_id=dest_chat_id,
+                                        photo=str(card_path),
+                                        caption=caption[:1020],
+                                        reply_markup=channel_kb,
+                                    )
+                                    photo_sent = True
+                                except Exception:
+                                    photo_sent = False
+                        if not photo_sent:
+                            chan_msg = format_channel_release_card(
+                                caption=caption,
+                                filename=saved_path.name,
+                                size_bytes=out_size,
+                                download_url=dl_url,
+                                stream_url=stream_url,
+                                package_type=pkg_fmt_lbl if not vid_flag else "",
+                                is_video=vid_flag,
+                                has_button=channel_kb is not None,
+                            )
+                            await self._send_text_safe(dest_chat_id, chan_msg, reply_markup=channel_kb)
+                        elif channel_kb is None and (dl_url or stream_url):
+                            chan_link = format_channel_release_card(
+                                caption="",
+                                filename=saved_path.name,
+                                size_bytes=out_size,
+                                download_url=dl_url,
+                                stream_url=stream_url,
+                                package_type=pkg_fmt_lbl if not vid_flag else "",
+                                is_video=vid_flag,
+                                has_button=False,
+                            )
+                            if chan_link:
+                                await self._send_text_safe(dest_chat_id, chan_link)
+
                     saved_msg = format_workspace_saved_card(
                         filename=saved_path.name,
                         size_bytes=out_size,
@@ -2177,9 +2286,7 @@ class QueueManager:
                         if ws_token
                         else None
                     )
-                    await self._send_text_safe(dest_chat_id, saved_msg, reply_markup=saved_kb)
-                    if dest_chat_id != job.chat_id:
-                        await self._send_text_safe(job.chat_id, saved_msg, reply_markup=saved_kb)
+                    await self._send_text_safe(job.chat_id, saved_msg, reply_markup=saved_kb)
                     return
                 elif active_batch is not None:
                     defer_cleanup = True
@@ -2291,6 +2398,23 @@ class QueueManager:
                     out_size=out_size,
                 )
 
+        except asyncio.CancelledError as cancel_exc:
+            if not job.cancel_event.is_set():
+                raise
+            await monitor.stop()
+            await updater.update(
+                f"🛑 **Trabajo `{job.job_id}` cancelado.**\n"
+                f"`{DIVIDER}`\n"
+                "Se liberaron todos los archivos temporales.",
+                force=True,
+            )
+            if job.batch_id and job.batch_id in self._batches:
+                with contextlib.suppress(Exception):
+                    await self._mark_batch_item_terminal(
+                        job,
+                        status="cancelled",
+                        error_summary="Cancelado por el usuario.",
+                    )
         except JobCancelledError:
             await monitor.stop()
             await updater.update(

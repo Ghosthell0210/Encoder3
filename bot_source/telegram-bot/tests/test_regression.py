@@ -97,7 +97,9 @@ def _ensure_external_stubs() -> None:
 
             h_types = types.ModuleType("hydrogram.types")
             h_types.InlineKeyboardButton = lambda *a, **kw: types.SimpleNamespace(
-                text=a[0] if a else kw.get("text", ""), callback_data=kw.get("callback_data", "")
+                text=a[0] if a else kw.get("text", ""),
+                callback_data=kw.get("callback_data", ""),
+                url=kw.get("url", ""),
             )
             h_types.InlineKeyboardMarkup = lambda rows, *a, **kw: types.SimpleNamespace(inline_keyboard=rows)
             sys.modules["hydrogram.types"] = h_types

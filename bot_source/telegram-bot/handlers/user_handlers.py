@@ -99,6 +99,7 @@ try:
         ApkAppDetails,
         ApkSearchResult,
         build_apk_filename,
+        clean_apk_version,
         fetch_apk_app_details,
         is_apk_store_url,
         search_apk_stores,
@@ -110,6 +111,8 @@ except ImportError:
     search_apk_stores = None  # type: ignore
     def is_apk_store_url(url: str) -> bool:  # type: ignore
         return False
+    def clean_apk_version(version: str, title: str = "") -> str:  # type: ignore
+        return str(version or "").strip()
     def build_apk_filename(title: str, **kwargs: Any) -> str:  # type: ignore
         return f"{title or 'app'}.apk"
 
@@ -2515,8 +2518,14 @@ def register_user_handlers(
                 )
             return False
         if hint_item is not None:
-            if not details.icon_url and getattr(hint_item, "icon_url", ""):
-                details.icon_url = hint_item.icon_url
+            hint_icon = str(getattr(hint_item, "icon_url", "") or "").strip()
+            cur_icon = str(details.icon_url or "").strip()
+            if hint_icon and (
+                not cur_icon
+                or ("/icon/" in hint_icon.lower() and "/icon/" not in cur_icon.lower())
+                or any(tok in cur_icon.lower() for tok in ("/screen/", "/screenshot", "feature-graphic", "banner"))
+            ):
+                details.icon_url = hint_icon
             if not details.package_id and getattr(hint_item, "package_id", ""):
                 details.package_id = hint_item.package_id
             if not details.developer and getattr(hint_item, "developer", ""):
@@ -3018,7 +3027,8 @@ def register_user_handlers(
     ) -> None:
         details: ApkAppDetails = ctx_obj["details"]
         chosen_url = str(getattr(version_opt, "url", "") or details.latest_download_page or details.url)
-        chosen_ver = str(getattr(version_opt, "version", "") or details.version or "")
+        raw_chosen_ver = str(getattr(version_opt, "version", "") or details.version or "")
+        chosen_ver = clean_apk_version(raw_chosen_ver, title=details.title)
         chosen_ptype = str(getattr(version_opt, "package_type", "") or details.package_type or "APK").upper()
         chosen_size_txt = str(getattr(version_opt, "size_text", "") or details.size_text or "")
 

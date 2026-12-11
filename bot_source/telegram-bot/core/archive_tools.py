@@ -64,7 +64,11 @@ def unique_workspace_path(workspace_root: Path, filename: str) -> Path:
     root = workspace_root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     raw = (filename or "archivo.bin").strip()
-    clean = "".join(c if c.isalnum() or c in " -_.()[]" else "_" for c in raw).strip(" .")
+    raw = re.sub(r"[®™©]+", "", raw)
+    raw = re.sub(r"[:/\\|]+", " ", raw)
+    clean = "".join(c if c.isalnum() or c in " -_.()[]" else " " for c in raw)
+    clean = re.sub(r"_+", "_", clean)
+    clean = " ".join(clean.split()).strip(" ._")
     if not clean:
         clean = "archivo.bin"
     candidate = resolve_workspace_path(root, clean)

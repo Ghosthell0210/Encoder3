@@ -24,6 +24,7 @@ from core.apk_stores import (
     ApkSearchResult,
     ApkVersionOption,
     build_apk_filename,
+    clean_apk_version,
     clear_apk_store_cache,
     fetch_apkpure_details,
     fetch_uptodown_details,
@@ -36,20 +37,26 @@ from core.apk_stores import (
     search_apkpure,
     search_uptodown,
 )
-from core.ffmpeg_engine import CompressionOptions
+from core.archive_tools import unique_workspace_path
+from core.fast_transfer import FastTransferPool
+from core.ffmpeg_engine import CompressionOptions, JobCancelledError
 from core.queue_manager import (
     POSTER_CARD_VF,
     POSTER_THUMB_VF,
     CompressionJob,
     QueueManager,
     _build_delivery_caption,
+    _download_poster_thumb,
 )
 from core.ui_helpers import (
     build_apk_details_keyboard,
     build_apk_search_keyboard,
     build_apk_versions_keyboard,
+    build_channel_download_keyboard,
     build_main_menu_keyboard,
     format_apk_ficha_caption,
+    format_channel_release_card,
+    format_workspace_saved_card,
 )
 from core.uploader import (
     DirectLinkStore,
@@ -176,7 +183,7 @@ class ApkStoresAndThumbsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_apk_store_url("https://apkpure.com/telegram/org.telegram.messenger"))
 
         fn_apk = build_apk_filename("WhatsApp: Messenger", version="v2.25.1", package_id="com.whatsapp", package_type="APK")
-        self.assertEqual(fn_apk, "WhatsApp_ Messenger v2.25.1 [com.whatsapp].apk")
+        self.assertEqual(fn_apk, "WhatsApp Messenger v2.25.1 [com.whatsapp].apk")
         fn_xapk = build_apk_filename("Call of Duty Mobile", version="1.0.48", package_id="com.codm", package_type="XAPK")
         self.assertEqual(fn_xapk, "Call of Duty Mobile v1.0.48 [com.codm].xapk")
 
@@ -511,6 +518,283 @@ class ApkStoresAndThumbsTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(delivered_link)
             self.assertTrue((cfg.workspace_dir / "BigGame.xapk").is_file())
             self.assertGreaterEqual(client.send_photo.await_count, 1)
+
+            # En /canal no deben aparecer textos/controles privados de /ls cuando el paquete va a servidor
+            ch_photo_cap = client.send_photo.await_args.kwargs.get("caption", "")
+            self.assertNotIn("/ls", ch_photo_cap)
+            self.assertNotIn("48 horas", ch_photo_cap)
+            self.assertNotIn("Borrar ahora", ch_photo_cap)
+            ch_kb = client.send_photo.await_args.kwargs.get("reply_markup")
+            ch_btn_texts = [b.text for row in getattr(ch_kb, "inline_keyboard", []) for b in row] if ch_kb else []
+            self.assertFalse(any("Borrar" in t or "/ls" in t for t in ch_btn_texts))
+
+            # El chat privado sí recibe la tarjeta de gestión /ls
+            private_msgs = [
+                c
+                for c in client.send_message.await_args_list
+                if (c.kwargs.get("chat_id") if "chat_id" in c.kwargs else (c.args[0] if c.args else None)) == job2.chat_id
+            ]
+            self.assertTrue(private_msgs)
+            priv_texts = "\n".join(
+                (m.kwargs.get("text") or (m.args[1] if len(m.args) > 1 else "")) for m in private_msgs
+            )
+            self.assertIn("Guardado en Servidor", priv_texts)
+
+    def test_clean_apk_version_and_filename_no_duplicates_or_double_underscores(self) -> None:
+        self.assertEqual(clean_apk_version("Telegram 12.10.0", "Telegram Messenger"), "12.10.0")
+        self.assertEqual(clean_apk_version("Call of Duty: Mobile 1.0.60", "Call of Duty®: Mobile"), "1.0.60")
+        fn_tg = build_apk_filename(
+            "Telegram Messenger",
+            version="Telegram 12.10.0",
+            package_id="org.telegram.messenger",
+            package_type="APK",
+        )
+        self.assertEqual(fn_tg, "Telegram Messenger v12.10.0 [org.telegram.messenger].apk")
+
+        fn_cod = build_apk_filename(
+            "Call of Duty®: Mobile",
+            version="Call of Duty: Mobile 1.0.60",
+            package_id="com.activision.callofduty.shooter",
+            package_type="XAPK",
+        )
+        self.assertEqual(fn_cod, "Call of Duty Mobile v1.0.60 [com.activision.callofduty.shooter].xapk")
+        self.assertNotIn("__", fn_cod)
+
+        with tempfile.TemporaryDirectory() as td:
+            ws_path = unique_workspace_path(Path(td), fn_cod)
+            self.assertEqual(ws_path.name, fn_cod)
+            self.assertNotIn("__", ws_path.name)
+
+    async def test_uptodown_prefers_square_icon_over_banner_og_image(self) -> None:
+        html_with_banner_og = """
+        <html>
+        <head>
+          <meta property="og:image" content="https://img.utdstc.com/screen/android/desc/codm-banner-16x9.jpg" />
+        </head>
+        <body>
+          <h1 id="detail-app-name" data-code="777">Call of Duty: Mobile</h1>
+          <div class="version">Call of Duty: Mobile 1.0.60</div>
+          <img id="detail-app-icon" data-src="https://img.utdstc.com/icon/f9e/4c1/call-of-duty-mobile-200.png" />
+          <table><tr><td>Package Name</td><td>com.activision.callofduty.shooter</td></tr></table>
+        </body></html>
+        """
+        with patch("core.apk_stores._fetch_store_html", new=AsyncMock(return_value=html_with_banner_og)), patch(
+            "core.apk_stores._fetch_store_json", new=AsyncMock(return_value={"data": []})
+        ):
+            details = await fetch_uptodown_details("https://call-of-duty-mobile.en.uptodown.com/android")
+        self.assertIsNotNone(details)
+        assert details is not None
+        self.assertEqual(details.version, "1.0.60")
+        self.assertIn("/icon/", details.icon_url)
+        self.assertNotIn("/screen/", details.icon_url)
+
+    async def test_download_poster_thumb_reads_all_chunks_and_rejects_truncated(self) -> None:
+        class _ChunkedContent:
+            def __init__(self, chunks: list[bytes]) -> None:
+                self._chunks = list(chunks)
+
+            async def read(self, _n: int = -1) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+        class _FakeResp:
+            def __init__(self, chunks: list[bytes], content_length: int) -> None:
+                self.status = 200
+                self.headers = {"Content-Type": "image/jpeg", "Content-Length": str(content_length)}
+                self.content = _ChunkedContent(chunks)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _FakeSession:
+            def __init__(self, resp_factory) -> None:
+                self._rf = resp_factory
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def get(self, *_a, **_kw):
+                return self._rf()
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "thumb.jpg"
+
+            # 1) Respuesta truncada (solo llega la mitad de Content-Length) -> debe rechazar sin llamar FFmpeg
+            fake_aiohttp = MagicMock()
+            fake_aiohttp.ClientTimeout = lambda **_kw: None
+            fake_aiohttp.ClientSession = lambda **_kw: _FakeSession(
+                lambda: _FakeResp([b"\xff\xd8\xff\xe0" + b"\x00" * 300], content_length=2000)
+            )
+            with patch.dict(sys.modules, {"aiohttp": fake_aiohttp}), patch(
+                "core.queue_manager._validate_external_url", side_effect=lambda u: u
+            ):
+                res_trunc = await _download_poster_thumb("https://cdn.example/icon.jpg", dest, for_photo_card=True)
+            self.assertIsNone(res_trunc)
+
+            # 2) Respuesta en múltiples chunks hasta EOF -> escribe archivo completo y corre FFmpeg
+            full_bytes = b"\xff\xd8\xff\xe0" + b"\x11" * 600 + b"\xff\xd9"
+            captured_raw: dict[str, bytes] = {}
+
+            async def _fake_exec(*cmd, **_kw):
+                raw_in = Path(cmd[cmd.index("-i") + 1])
+                captured_raw["bytes"] = raw_in.read_bytes()
+                out_p = Path(cmd[-1])
+                out_p.write_bytes(full_bytes)
+                proc = MagicMock()
+                proc.returncode = 0
+                proc.communicate = AsyncMock(return_value=(b"", b""))
+                return proc
+
+            fake_aiohttp_ok = MagicMock()
+            fake_aiohttp_ok.ClientTimeout = lambda **_kw: None
+            fake_aiohttp_ok.ClientSession = lambda **_kw: _FakeSession(
+                lambda: _FakeResp([full_bytes[:150], full_bytes[150:350], full_bytes[350:]], content_length=len(full_bytes))
+            )
+            with patch.dict(sys.modules, {"aiohttp": fake_aiohttp_ok}), patch(
+                "core.queue_manager._validate_external_url", side_effect=lambda u: u
+            ), patch("core.queue_manager.asyncio.create_subprocess_exec", side_effect=_fake_exec):
+                res_ok = await _download_poster_thumb("https://cdn.example/icon.jpg", dest, for_photo_card=True)
+            self.assertEqual(res_ok, dest)
+            self.assertEqual(captured_raw.get("bytes"), full_bytes)
+            self.assertFalse(dest.with_suffix(".raw_img").exists())
+
+    async def test_channel_release_card_hides_ls_and_workspace_card_preserves_package(self) -> None:
+        ch_kb = build_channel_download_keyboard(
+            download_url="https://example.com/dl/app.xapk",
+            package_type="XAPK",
+            size_bytes=int(2.26 * 1024 ** 3),
+        )
+        self.assertIsNotNone(ch_kb)
+        assert ch_kb is not None
+        self.assertEqual(ch_kb.inline_keyboard[0][0].url, "https://example.com/dl/app.xapk")
+        self.assertIn("XAPK", ch_kb.inline_keyboard[0][0].text)
+
+        ch_cap = format_channel_release_card(
+            caption="🎮 **Call of Duty: Mobile**\n├ **Paquete:** `com.activision.callofduty.shooter`\n└ **Versión:** `1.0.60` (`XAPK`)",
+            filename="Call of Duty Mobile v1.0.60 [com.activision.callofduty.shooter].xapk",
+            size_bytes=int(2.26 * 1024 ** 3),
+            download_url="https://example.com/dl/app.xapk",
+            package_type="XAPK",
+            has_button=True,
+        )
+        self.assertIn("Call of Duty: Mobile", ch_cap)
+        self.assertIn("com.activision.callofduty.shooter", ch_cap)
+        self.assertNotIn("/ls", ch_cap)
+        self.assertNotIn("48 horas", ch_cap)
+        self.assertNotIn("🗑️", ch_cap)
+
+        ws_card = format_workspace_saved_card(
+            filename="Call of Duty Mobile v1.0.60 [com.activision.callofduty.shooter].xapk",
+            size_bytes=int(2.26 * 1024 ** 3),
+            download_url="https://example.com/dl/app.xapk",
+            ttl_hours=48,
+        )
+        self.assertIn("[com.activision.callofduty.shooter].xapk", ws_card)
+
+    async def test_fast_transfer_cancel_has_no_unretrieved_loop_exceptions_and_spawns_sockets(self) -> None:
+        loop = asyncio.get_running_loop()
+        loop_exceptions: list[dict] = []
+        old_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _l, ctx: loop_exceptions.append(ctx))
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                f_path = Path(td) / "big.bin"
+                f_path.write_bytes(b"A" * (12 * 1024 * 1024))
+
+                sess_obj = MagicMock()
+                sess_obj.auth_key = b"\x01" * 256
+                sess_obj.dc_id = 4
+                sess_obj.test_mode = False
+                sess_obj.is_connected = True
+
+                async def _slow_invoke(_req, **_kw):
+                    await asyncio.sleep(0.05)
+                    return True
+
+                sess_obj.invoke = AsyncMock(side_effect=_slow_invoke)
+
+                client = MagicMock()
+                client.is_connected = True
+                client.session = sess_obj
+                client.media_sessions = {4: sess_obj}
+                client.storage = MagicMock()
+                client.storage.dc_id = AsyncMock(return_value=4)
+                client.storage.test_mode = AsyncMock(return_value=False)
+
+                pool = FastTransferPool(client, workers=6, max_sockets=3)
+
+                class _FakeSessionCls:
+                    def __init__(self, *_a, **_kw) -> None:
+                        self.is_connected = True
+                        self.auth_key = b"\x01" * 256
+                        self.dc_id = 4
+                        self.test_mode = False
+
+                    async def start(self) -> None:
+                        self.is_connected = True
+
+                    async def stop(self) -> None:
+                        self.is_connected = False
+
+                    async def invoke(self, _req, **_kw):
+                        await asyncio.sleep(0.05)
+                        return True
+
+                with patch("core.fast_transfer.Session", _FakeSessionCls):
+                    sockets = await pool._acquire_sessions(4, client)
+                self.assertEqual(len(sockets), 3)
+
+                cancel_evt = asyncio.Event()
+                prog_calls = 0
+
+                async def _prog(_done: int, _total: int) -> None:
+                    nonlocal prog_calls
+                    prog_calls += 1
+                    cancel_evt.set()
+                    raise JobCancelledError("Subida cancelada.")
+
+                with self.assertRaises((asyncio.CancelledError, JobCancelledError)):
+                    await pool.upload_file_fast(
+                        f_path,
+                        client=client,
+                        cancel_event=cancel_evt,
+                        on_progress=_prog,
+                    )
+                await asyncio.sleep(0.05)
+                self.assertGreaterEqual(prog_calls, 1)
+                unretrieved = [
+                    c for c in loop_exceptions if "never retrieved" in str(c.get("message", "")).lower()
+                ]
+                self.assertEqual(unretrieved, [])
+        finally:
+            loop.set_exception_handler(old_handler)
+
+    def test_channel_update_announcement_pretty_spanish_sections(self) -> None:
+        from core.git_updater import format_update_channel_announcement, summarize_update_changes
+
+        summary = summarize_update_changes(
+            commit_subjects=[
+                "feat: buscador /apk en Uptodown y APKPure",
+                "remove: quitar texto privado de /ls del canal público",
+                "fix: descarga completa de miniaturas e iconos",
+            ],
+            changed_files=["core/apk_stores.py", "core/queue_manager.py", "core/ui_helpers.py"],
+            commit_sha="a1b2c3d4e5",
+        )
+        card = format_update_channel_announcement(summary)
+        self.assertIn("Bot Actualizado", card)
+        self.assertIn("✨ **Añadido**", card)
+        self.assertIn("🔧 **Arreglado**", card)
+        self.assertIn("🗑️ **Quitado / Limpiado**", card)
+        self.assertIn("📦 **Versión y archivos**", card)
+        self.assertIn("a1b2c3d", card)
+        self.assertIn("🟢 *Bot reiniciado y 100% operativo.*", card)
 
 
 if __name__ == "__main__":
