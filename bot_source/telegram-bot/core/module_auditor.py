@@ -125,9 +125,18 @@ async def pre_restart_validate(base_dir: Path) -> tuple[bool, list[str]]:
     if not ok_syntax:
         return False, syntax_errors
 
+    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    local_site = str(Path(base_dir) / ".local" / "lib" / py_ver / "site-packages")
     probe_script = (
-        "import importlib, sys\n"
+        "import importlib, sys, site\n"
         f"sys.path.insert(0, {str(base_dir)!r})\n"
+        f"sys.path.insert(0, {local_site!r})\n"
+        "try:\n"
+        "  us = site.getusersitepackages()\n"
+        "  if us and us not in sys.path:\n"
+        "    sys.path.insert(0, us)\n"
+        "except Exception:\n"
+        "  pass\n"
         "modules = [\n"
         "  'config', 'core.database', 'core.ffmpeg_bootstrap', 'core.ffmpeg_engine',\n"
         "  'core.media_probe', 'core.media_tools', 'core.archive_tools',\n"
