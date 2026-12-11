@@ -147,6 +147,10 @@ class ProcessedHistoryRecord:
     file_size: int
     action_kind: str
     created_at: int
+    category: str = ""
+    dest_kind: str = ""
+    source_site: str = ""
+    delivery_url: str = ""
 
 
 @dataclass(slots=True)
@@ -339,6 +343,7 @@ class Database:
 
         await self._migrate_users_table()
         await self._migrate_watched_channels_table()
+        await self._migrate_processed_history_table()
 
         await self._conn.execute(
             """
@@ -406,6 +411,26 @@ class Database:
         for col, sql in migrations.items():
             if col not in existing:
                 await self._conn.execute(sql)
+
+    async def _migrate_processed_history_table(self) -> None:
+        async with self.conn.execute("PRAGMA table_info(processed_history);") as cursor:
+            existing = {str(r["name"]) for r in await cursor.fetchall()}
+
+        migrations = {
+            "category": "ALTER TABLE processed_history ADD COLUMN category TEXT NOT NULL DEFAULT '';",
+            "dest_kind": "ALTER TABLE processed_history ADD COLUMN dest_kind TEXT NOT NULL DEFAULT '';",
+            "source_site": "ALTER TABLE processed_history ADD COLUMN source_site TEXT NOT NULL DEFAULT '';",
+            "delivery_url": "ALTER TABLE processed_history ADD COLUMN delivery_url TEXT NOT NULL DEFAULT '';",
+        }
+        for col, sql in migrations.items():
+            if col not in existing:
+                await self._conn.execute(sql)
+        await self._conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_processed_history_category
+                ON processed_history(category, created_at DESC);
+            """
+        )
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -1005,25 +1030,32 @@ class Database:
         await self._conn.commit()
         return cursor.rowcount > 0
 
+    @staticmethod
+    def _row_to_processed(r: aiosqlite.Row) -> ProcessedHistoryRecord:
+        keys = set(r.keys()) if hasattr(r, "keys") else set()
+        return ProcessedHistoryRecord(
+            item_key=str(r["item_key"]),
+            title=str(r["title"] or ""),
+            source_url=str(r["source_url"] or ""),
+            file_size=int(r["file_size"] or 0),
+            action_kind=str(r["action_kind"] or ""),
+            created_at=int(r["created_at"] or 0),
+            category=str(r["category"] or "") if "category" in keys else "",
+            dest_kind=str(r["dest_kind"] or "") if "dest_kind" in keys else "",
+            source_site=str(r["source_site"] or "") if "source_site" in keys else "",
+            delivery_url=str(r["delivery_url"] or "") if "delivery_url" in keys else "",
+        )
+
     async def is_item_processed(self, item_key: str) -> ProcessedHistoryRecord | None:
         clean = (item_key or "").strip()
         if not clean:
             return None
         async with self.conn.execute(
-            "SELECT item_key, title, source_url, file_size, action_kind, created_at FROM processed_history WHERE item_key = ?;",
+            "SELECT * FROM processed_history WHERE item_key = ?;",
             (clean,),
         ) as cursor:
             r = await cursor.fetchone()
-            if not r:
-                return None
-            return ProcessedHistoryRecord(
-                item_key=str(r["item_key"]),
-                title=str(r["title"] or ""),
-                source_url=str(r["source_url"] or ""),
-                file_size=int(r["file_size"] or 0),
-                action_kind=str(r["action_kind"] or ""),
-                created_at=int(r["created_at"] or 0),
-            )
+            return self._row_to_processed(r) if r else None
 
     async def record_processed_item(
         self,
@@ -1032,6 +1064,11 @@ class Database:
         source_url: str = "",
         file_size: int = 0,
         action_kind: str = "",
+        *,
+        category: str = "",
+        dest_kind: str = "",
+        source_site: str = "",
+        delivery_url: str = "",
     ) -> None:
         clean = (item_key or "").strip()
         if not clean:
@@ -1039,16 +1076,34 @@ class Database:
         now = int(time.time())
         await self.conn.execute(
             """
-            INSERT INTO processed_history (item_key, title, source_url, file_size, action_kind, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO processed_history (
+                item_key, title, source_url, file_size, action_kind, created_at,
+                category, dest_kind, source_site, delivery_url
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(item_key) DO UPDATE SET
                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE processed_history.title END,
                 source_url = CASE WHEN excluded.source_url != '' THEN excluded.source_url ELSE processed_history.source_url END,
                 file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE processed_history.file_size END,
                 action_kind = CASE WHEN excluded.action_kind != '' THEN excluded.action_kind ELSE processed_history.action_kind END,
+                category = CASE WHEN excluded.category != '' THEN excluded.category ELSE processed_history.category END,
+                dest_kind = CASE WHEN excluded.dest_kind != '' THEN excluded.dest_kind ELSE processed_history.dest_kind END,
+                source_site = CASE WHEN excluded.source_site != '' THEN excluded.source_site ELSE processed_history.source_site END,
+                delivery_url = CASE WHEN excluded.delivery_url != '' THEN excluded.delivery_url ELSE processed_history.delivery_url END,
                 created_at = excluded.created_at;
             """,
-            (clean[:320], title.strip()[:140], source_url.strip()[:512], int(file_size), action_kind[:40], now),
+            (
+                clean[:320],
+                title.strip()[:140],
+                source_url.strip()[:512],
+                int(file_size),
+                action_kind[:40],
+                now,
+                category.strip().lower()[:24],
+                dest_kind.strip().lower()[:24],
+                source_site.strip().lower()[:32],
+                delivery_url.strip()[:512],
+            ),
         )
         await self.conn.execute(
             """
@@ -1059,6 +1114,67 @@ class Database:
             """
         )
         await self._conn.commit()
+
+    async def get_catalog_items(
+        self,
+        *,
+        category: str = "all",
+        query: str = "",
+        limit: int = 8,
+        offset: int = 0,
+    ) -> tuple[list[ProcessedHistoryRecord], int]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        cat_clean = (category or "all").strip().lower()
+        if cat_clean == "video":
+            clauses.append("category IN ('movie', 'series')")
+        elif cat_clean and cat_clean != "all":
+            clauses.append("category = ?")
+            params.append(cat_clean)
+        q_clean = " ".join((query or "").split()).strip()
+        if q_clean:
+            clauses.append("(title LIKE ? OR source_site LIKE ? OR source_url LIKE ?)")
+            like_q = f"%{q_clean}%"
+            params.extend([like_q, like_q, like_q])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        async with self.conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM processed_history {where};",
+            params,
+        ) as c_cur:
+            c_row = await c_cur.fetchone()
+        total = int(c_row["cnt"]) if c_row else 0
+
+        cap = max(1, min(50, int(limit)))
+        off = max(0, int(offset))
+        async with self.conn.execute(
+            f"SELECT * FROM processed_history {where} ORDER BY created_at DESC LIMIT ? OFFSET ?;",
+            [*params, cap, off],
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [self._row_to_processed(r) for r in rows], total
+
+    async def get_category_stats(self) -> dict[str, tuple[int, int]]:
+        async with self.conn.execute(
+            """
+            SELECT COALESCE(NULLIF(category, ''), 'file') AS cat,
+                   COUNT(*) AS cnt,
+                   COALESCE(SUM(file_size), 0) AS total_bytes
+            FROM processed_history
+            GROUP BY cat;
+            """
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return {str(r["cat"]): (int(r["cnt"]), int(r["total_bytes"])) for r in rows}
+
+    async def get_recent_history(self, limit: int = 8) -> list[ProcessedHistoryRecord]:
+        cap = max(1, min(30, int(limit)))
+        async with self.conn.execute(
+            "SELECT * FROM processed_history ORDER BY created_at DESC LIMIT ?;",
+            (cap,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        return [self._row_to_processed(r) for r in rows]
 
     async def clear_processed_history(self) -> int:
         cursor = await self.conn.execute("DELETE FROM processed_history;")

@@ -16,6 +16,7 @@ import shlex
 import shutil
 import time
 import weakref
+import zipfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -135,12 +136,28 @@ except ImportError:
     def build_apk_filename(title: str, **kwargs: Any) -> str:  # type: ignore
         return f"{title or 'app'}.apk"
 
+try:
+    from core.gamezfull import (
+        GAMEZFULL_DEFAULT_PASSWORDS,
+        build_gamezfull_filename,
+        fetch_gamezfull_post,
+        is_gamezfull_url,
+    )
+except ImportError:
+    GAMEZFULL_DEFAULT_PASSWORDS = ("www.gamezfull.com", "gamezfull.com", "gamezfull")  # type: ignore
+    fetch_gamezfull_post = None  # type: ignore
+    def is_gamezfull_url(url: str) -> bool:  # type: ignore
+        return False
+    def build_gamezfull_filename(title: str, *, release_tag: str = "", ext: str = ".rar") -> str:  # type: ignore
+        return f"{title or 'juego_pc'}{ext}"
+
 from core import net_guard
 from core.archive_tools import (
     DEFAULT_WORKSPACE_TTL_HOURS,
     extract_archive,
     is_archive_file,
     is_video_file,
+    is_workspace_pinned,
     load_workspace_ttl,
     probe_archive_status,
     resolve_workspace_path,
@@ -1756,6 +1773,43 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
             raise
         except Exception as exc:
             logger.debug("Probe dedicado APK (%s) falló: %s", url[:60], exc)
+
+    if is_gamezfull_url(url) and fetch_gamezfull_post is not None:
+        try:
+            gz_post = await fetch_gamezfull_post(url)
+            if gz_post is not None:
+                gz_fname = build_gamezfull_filename(
+                    gz_post.title,
+                    release_tag=gz_post.release_tag,
+                    ext=".rar",
+                )
+                return UrlProbeResult(
+                    url=gz_post.url,
+                    title=gz_post.title or "Juego PC",
+                    is_direct_file=True,
+                    is_non_video=True,
+                    filename=gz_fname,
+                    extractor_key="gamezfull",
+                    media_id=gz_post.url,
+                    poster_url=gz_post.poster_url or "",
+                    overview=gz_post.overview or "",
+                    genres=list(gz_post.genres or []),
+                    languages=list(gz_post.languages or []),
+                    servers=list(dict.fromkeys(opt.label for opt in (gz_post.downloads or []))),
+                    extra_meta={
+                        "category": "game",
+                        "source_site": "gamezfull",
+                        "game_size": gz_post.size_text or "",
+                        "game_release": gz_post.release_tag or "",
+                        "game_platform": gz_post.platform or "PC",
+                        "game_requirements": gz_post.requirements or "",
+                        "game_languages": ", ".join(gz_post.languages or []),
+                    },
+                )
+        except ValueError:
+            raise
+        except Exception as exc:
+            logger.debug("Probe dedicado Gamezfull (%s) falló: %s", url[:60], exc)
 
     host = identify_file_host(url)
     if host in {"mega", "gofile"} or (host == "megaup" and "/folder/" in url.lower()):
@@ -4555,6 +4609,308 @@ async def download_from_url(
             )
         return out_apk
 
+    if is_gamezfull_url(url) and fetch_gamezfull_post is not None:
+        gz_post = await fetch_gamezfull_post(url)
+        if gz_post is not None:
+            filename_hint = filename_hint or build_gamezfull_filename(
+                gz_post.title,
+                release_tag=gz_post.release_tag,
+                ext=".rar",
+            )
+            excluded_gz = {str(u).strip() for u in (excluded_source_urls or []) if str(u).strip()}
+            gz_options = list(gz_post.downloads or [])
+            pref_gz = (preferred_source_url or "").strip()
+            pref_gz_prov = (preferred_provider or "").strip().lower()
+            if pref_gz:
+                matched_opts = [
+                    opt
+                    for opt in gz_options
+                    if opt.option_id == pref_gz or any(u.strip() == pref_gz for u in opt.urls)
+                ]
+                if matched_opts:
+                    gz_options = matched_opts
+            elif pref_gz_prov and pref_gz_prov != "auto":
+                matched_opts = [
+                    opt
+                    for opt in gz_options
+                    if pref_gz_prov == (opt.provider or "").lower()
+                    or pref_gz_prov == (opt.kind or "").lower()
+                ]
+                if matched_opts:
+                    gz_options = matched_opts
+
+            gz_options = [
+                opt for opt in gz_options if opt.urls and not any(u.strip() in excluded_gz for u in opt.urls)
+            ]
+
+            def _apply_gz_filename(res_path: Path) -> Path:
+                ext_real = res_path.suffix.lower() or Path(filename_hint).suffix.lower() or ".rar"
+                target_name = build_gamezfull_filename(
+                    gz_post.title,
+                    release_tag=gz_post.release_tag,
+                    ext=ext_real,
+                )
+                target_path = dest_dir / target_name
+                if res_path.resolve() != target_path.resolve():
+                    try:
+                        if target_path.exists():
+                            target_path.unlink()
+                        shutil.move(str(res_path), str(target_path))
+                        return target_path
+                    except OSError:
+                        return res_path
+                return res_path
+
+            async def _extract_gamezfull_archive(
+                arc_path: Path,
+                cleanup_dir: Path | None = None,
+            ) -> tuple[Path | None, str]:
+                await _emit_stage("Descomprimiendo juego PC...")
+                ext_dir = dest_dir / f"gz_ext_{secrets.token_hex(3)}"
+                shutil.rmtree(ext_dir, ignore_errors=True)
+                ext_dir.mkdir(parents=True, exist_ok=True)
+                extra_pws: list[str] = []
+
+                def _cleanup_gz() -> None:
+                    shutil.rmtree(ext_dir, ignore_errors=True)
+                    with contextlib.suppress(OSError):
+                        arc_path.unlink(missing_ok=True)
+                    if cleanup_dir is not None:
+                        shutil.rmtree(cleanup_dir, ignore_errors=True)
+
+                def _collect_extracted_game() -> tuple[Path | None, str]:
+                    all_files = [p for p in ext_dir.rglob("*") if p.is_file() and p.stat().st_size > 0]
+                    if not all_files:
+                        return None, "archivo comprimido vacío"
+                    for txt_p in all_files:
+                        if txt_p.suffix.lower() in {".txt", ".nfo"} and txt_p.stat().st_size <= 65536:
+                            with contextlib.suppress(OSError):
+                                for c_pw in extract_archive_passwords_from_text(
+                                    txt_p.read_text(encoding="utf-8", errors="replace")
+                                ):
+                                    if c_pw not in extra_pws:
+                                        extra_pws.append(c_pw)
+                    meaningful = [
+                        p
+                        for p in all_files
+                        if p.suffix.lower() not in {".txt", ".nfo", ".url", ".html", ".htm"}
+                        and "readme" not in p.name.lower()
+                        and "leeme" not in p.name.lower()
+                    ]
+                    target_files = meaningful or all_files
+                    if len(target_files) == 1:
+                        only_f = target_files[0]
+                        out_f = dest_dir / only_f.name
+                        shutil.move(str(only_f), str(out_f))
+                        return out_f, ""
+                    iso_files = [p for p in target_files if p.suffix.lower() in {".iso", ".img"}]
+                    if len(iso_files) == 1 and len(target_files) <= 3:
+                        only_iso = iso_files[0]
+                        out_f = dest_dir / only_iso.name
+                        shutil.move(str(only_iso), str(out_f))
+                        return out_f, ""
+                    bundle_name = build_gamezfull_filename(
+                        gz_post.title,
+                        release_tag=gz_post.release_tag,
+                        ext=".zip",
+                    )
+                    bundle_path = dest_dir / bundle_name
+                    with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                        for f_item in all_files:
+                            arcname = f_item.relative_to(ext_dir).as_posix()
+                            zf.write(f_item, arcname=arcname)
+                    return bundle_path, ""
+
+                cand_pws: list[str] = []
+                seen_gz_pw: set[str] = set()
+                for pw in [*(gz_post.passwords or []), *GAMEZFULL_DEFAULT_PASSWORDS]:
+                    cpw = (pw or "").strip()
+                    if cpw and cpw.lower() not in seen_gz_pw:
+                        seen_gz_pw.add(cpw.lower())
+                        cand_pws.append(cpw)
+
+                last_err = ""
+                for pw_try in [None, *cand_pws]:
+                    if cancel_event.is_set():
+                        raise JobCancelledError("Descarga cancelada durante descompresión.")
+                    try:
+                        await extract_archive(arc_path, ext_dir, bin_dir, password=pw_try)
+                        out_game, collect_err = _collect_extracted_game()
+                        if out_game is not None:
+                            _cleanup_gz()
+                            return out_game, ""
+                        last_err = collect_err
+                        break
+                    except JobCancelledError:
+                        raise
+                    except Exception as exc_ext:
+                        last_err = str(exc_ext)[:140]
+                        shutil.rmtree(ext_dir, ignore_errors=True)
+                        ext_dir.mkdir(parents=True, exist_ok=True)
+                        if pw_try is None:
+                            st_arc = await probe_archive_status(arc_path, bin_dir, password=None)
+                            if st_arc.status == "html":
+                                _cleanup_gz()
+                                raise HtmlInsteadOfFileError(st_arc.detail)
+                            if st_arc.status in {"missing_volume", "corrupt"}:
+                                _cleanup_gz()
+                                return None, st_arc.detail or last_err
+                            if st_arc.status not in {"needs_password", "wrong_password"} and not any(
+                                t in last_err.lower() for t in ("contraseña", "password", "encrypted", "headers error")
+                            ):
+                                break
+
+                if request_archive_password is not None and not cancel_event.is_set() and any(
+                    t in last_err.lower() for t in ("contraseña", "password", "encrypted", "headers error")
+                ):
+                    for attempt_idx in range(1, 4):
+                        await _emit_stage(f"Esperando contraseña RAR en Telegram ({attempt_idx}/3)...")
+                        user_pw = await request_archive_password(arc_path.name, attempt_idx, 3, attempt_idx > 1)
+                        if not user_pw:
+                            break
+                        try:
+                            await extract_archive(arc_path, ext_dir, bin_dir, password=user_pw)
+                            out_game, collect_err = _collect_extracted_game()
+                            if out_game is not None:
+                                _cleanup_gz()
+                                return out_game, ""
+                            last_err = collect_err
+                            break
+                        except JobCancelledError:
+                            raise
+                        except Exception as exc_upw:
+                            last_err = str(exc_upw)[:140]
+                            shutil.rmtree(ext_dir, ignore_errors=True)
+                            ext_dir.mkdir(parents=True, exist_ok=True)
+
+                shutil.rmtree(ext_dir, ignore_errors=True)
+                return None, last_err or "no se pudo extraer el archivo del juego"
+
+            gz_errs: list[str] = []
+            for opt in gz_options[:6]:
+                if cancel_event.is_set():
+                    raise JobCancelledError("Descarga cancelada por el usuario.")
+                try:
+                    if opt.kind == "torrent":
+                        await _emit_stage(f"Descargando torrent ({opt.label})...")
+
+                        def _free_gz_b() -> int:
+                            return max(0, int(shutil.disk_usage(dest_dir).free) - 512 * 1024 * 1024)
+
+                        tor_res = await download_torrent_or_magnet(
+                            opt.urls[0],
+                            dest_dir / f"gz_tor_{secrets.token_hex(2)}",
+                            _free_gz_b,
+                            cancel_event=cancel_event,
+                        )
+                        tor_files = [Path(f) for f in (tor_res.files or []) if Path(f).is_file()]
+                        if not tor_files:
+                            raise RuntimeError("el torrent no descargó archivos")
+                        if len(tor_files) == 1:
+                            only_tf = tor_files[0]
+                            if is_archive_file(only_tf):
+                                ext_tf, _ = await _extract_gamezfull_archive(only_tf)
+                                if ext_tf is not None:
+                                    return _apply_gz_filename(ext_tf)
+                            return _apply_gz_filename(only_tf)
+                        # Múltiples archivos en torrent: empaquetar rápido sin recompresión si no es RAR multiparte
+                        arc_first = next((p for p in tor_files if is_archive_file(p)), None)
+                        if arc_first is not None:
+                            ext_tf, _ = await _extract_gamezfull_archive(arc_first)
+                            if ext_tf is not None:
+                                return _apply_gz_filename(ext_tf)
+                        bundle_t = dest_dir / build_gamezfull_filename(
+                            gz_post.title, release_tag=gz_post.release_tag, ext=".zip"
+                        )
+                        with zipfile.ZipFile(bundle_t, "w", compression=zipfile.ZIP_STORED) as zf:
+                            for tf in tor_files:
+                                zf.write(tf, arcname=tf.name)
+                        return bundle_t
+
+                    if len(opt.urls) > 1:
+                        parts_dir = dest_dir / f"gz_parts_{secrets.token_hex(3)}"
+                        shutil.rmtree(parts_dir, ignore_errors=True)
+                        parts_dir.mkdir(parents=True, exist_ok=True)
+                        part_files: list[Path] = []
+                        try:
+                            total_p = len(opt.urls)
+                            for idx_p, part_u in enumerate(opt.urls, 1):
+                                await _emit_stage(f"Descargando {opt.provider.upper()} · Parte {idx_p}/{total_p}")
+
+                                async def _gz_part_prog(db: int, tb: int, sb: float, _i: int = idx_p, _n: int = total_p) -> None:
+                                    if not on_progress:
+                                        return
+                                    if tb > 0:
+                                        pf = min(1.0, max(0.0, db / float(tb)))
+                                        ov = ((_i - 1) + pf) / float(_n)
+                                        ptot = max(tb * _n, 1)
+                                        await on_progress(int(ov * ptot), ptot, sb)
+                                    else:
+                                        await on_progress(db, tb, sb)
+
+                                p_hint = Path(unquote(urlparse(part_u).path)).name or f"parte_{idx_p:02d}.rar"
+                                if is_mega_url(part_u):
+                                    p_dl = await download_mega_url(
+                                        _validate_external_url(part_u),
+                                        parts_dir,
+                                        cancel_event,
+                                        _gz_part_prog,
+                                        bin_dir,
+                                    )
+                                else:
+                                    p_dl = await _download_host_with_recovery(
+                                        part_u,
+                                        host_hint=identify_file_host(part_u),
+                                        cur_headers=extra_headers,
+                                        cur_filename_hint=p_hint,
+                                        dest_override=parts_dir,
+                                        progress_cb=_gz_part_prog,
+                                    )
+                                head_b = p_dl.read_bytes()[:96].lstrip().lower()
+                                if _looks_like_html_bytes(head_b):
+                                    p_dl.unlink(missing_ok=True)
+                                    raise HtmlInsteadOfFileError(f"la parte {idx_p}/{total_p} devolvió HTML")
+                                part_files.append(p_dl)
+                            first_arc = next((p for p in part_files if is_archive_file(p)), part_files[0])
+                            ext_out, ext_err = await _extract_gamezfull_archive(first_arc, cleanup_dir=parts_dir)
+                            if ext_out is not None:
+                                return _apply_gz_filename(ext_out)
+                            raise RuntimeError(ext_err or "no se pudo descomprimir el juego multiparte")
+                        except Exception:
+                            shutil.rmtree(parts_dir, ignore_errors=True)
+                            raise
+
+                    single_u = opt.urls[0]
+                    await _emit_stage(f"Descargando {opt.label}...")
+                    if is_mega_url(single_u):
+                        dl_single = await download_mega_url(
+                            _validate_external_url(single_u),
+                            dest_dir,
+                            cancel_event,
+                            on_progress,
+                            bin_dir,
+                        )
+                    else:
+                        dl_single = await _download_host_with_recovery(
+                            single_u,
+                            host_hint=identify_file_host(single_u),
+                            cur_headers=extra_headers,
+                            cur_filename_hint=filename_hint,
+                        )
+                    if is_archive_file(dl_single):
+                        ext_single, _ = await _extract_gamezfull_archive(dl_single)
+                        if ext_single is not None:
+                            return _apply_gz_filename(ext_single)
+                    return _apply_gz_filename(dl_single)
+                except (JobCancelledError, ValueError):
+                    raise
+                except Exception as exc_opt:
+                    gz_errs.append(f"{opt.label}: {str(exc_opt)[:100]}")
+                    continue
+
+            tail_gz = " · ".join(gz_errs[:3]) if gz_errs else "sin servidores disponibles"
+            raise RuntimeError(f"No se pudo descargar '{gz_post.title}' desde Gamezfull ({tail_gz}).")
+
     orig_url = url
     host = identify_file_host(url)
     host_expected_size = 0
@@ -5017,16 +5373,18 @@ class DirectLinkStore:
             if not isinstance(tok, str) or not isinstance(meta, dict):
                 continue
             rel = str(meta.get("rel_path") or "").strip().lstrip("/\\")
+            is_pinned = bool(meta.get("pinned"))
             try:
                 exp = float(meta.get("expires_at") or 0)
             except (TypeError, ValueError):
                 exp = 0.0
-            if not rel or exp <= now:
+            if not rel or (not is_pinned and exp <= now):
                 continue
             loaded[tok] = {
                 "rel_path": rel,
                 "expires_at": exp,
                 "owner_id": int(meta.get("owner_id") or 0),
+                "pinned": is_pinned,
             }
         self._ws_tokens = loaded
 
@@ -5197,6 +5555,7 @@ class DirectLinkStore:
         *,
         owner_id: int = 0,
         expires_at: float | None = None,
+        pinned: bool = False,
     ) -> tuple[str, str, str, float]:
         """Genera o reutiliza un enlace HTTP directo persistente para un archivo en /ls."""
         target = resolve_workspace_path(self.config.workspace_dir, rel_path)
@@ -5204,6 +5563,7 @@ class DirectLinkStore:
             raise FileNotFoundError("El archivo solicitado no existe en /ls.")
         ws_root = self.config.workspace_dir.resolve()
         norm_rel = target.resolve().relative_to(ws_root).as_posix()
+        eff_pinned = bool(pinned or is_workspace_pinned(self.config.data_dir, norm_rel))
 
         ttl_map = load_workspace_ttl(self.config.data_dir)
         now = time.time()
@@ -5212,9 +5572,11 @@ class DirectLinkStore:
         token = ""
         for existing_tok, meta in list(self._ws_tokens.items()):
             if meta.get("rel_path") == norm_rel:
-                if float(meta.get("expires_at") or 0) > now:
+                was_pinned = bool(meta.get("pinned")) or eff_pinned
+                if was_pinned or float(meta.get("expires_at") or 0) > now:
                     token = existing_tok
                     meta["expires_at"] = max(float(meta.get("expires_at") or 0), exp)
+                    meta["pinned"] = was_pinned
                     if owner_id and not meta.get("owner_id"):
                         meta["owner_id"] = int(owner_id)
                     exp = float(meta["expires_at"])
@@ -5228,6 +5590,7 @@ class DirectLinkStore:
                 "rel_path": norm_rel,
                 "expires_at": exp,
                 "owner_id": int(owner_id or 0),
+                "pinned": eff_pinned,
             }
 
         self._save_workspace_tokens()
@@ -5241,11 +5604,49 @@ class DirectLinkStore:
         meta = self._ws_tokens.get(token)
         if not meta:
             return None
-        if float(meta.get("expires_at") or 0) <= time.time():
+        rel = str(meta.get("rel_path") or "")
+        is_pinned = bool(meta.get("pinned")) or is_workspace_pinned(self.config.data_dir, rel)
+        if not is_pinned and float(meta.get("expires_at") or 0) <= time.time():
             self._ws_tokens.pop(token, None)
             self._save_workspace_tokens()
             return None
-        return dict(meta)
+        out = dict(meta)
+        out["pinned"] = is_pinned
+        return out
+
+    def set_workspace_pin(self, rel_path: str, pinned: bool) -> int:
+        norm = (rel_path or "").strip().replace("\\", "/").strip("/")
+        if not norm:
+            return 0
+        prefix = f"{norm}/"
+        updated = 0
+        for meta in self._ws_tokens.values():
+            r = str(meta.get("rel_path") or "")
+            if r == norm or r.startswith(prefix):
+                meta["pinned"] = bool(pinned)
+                updated += 1
+        if updated:
+            self._save_workspace_tokens()
+        return updated
+
+    def rename_workspace_path(self, old_rel_path: str, new_rel_path: str) -> int:
+        old_norm = (old_rel_path or "").strip().replace("\\", "/").strip("/")
+        new_norm = (new_rel_path or "").strip().replace("\\", "/").strip("/")
+        if not old_norm or not new_norm:
+            return 0
+        old_prefix = f"{old_norm}/"
+        updated = 0
+        for meta in self._ws_tokens.values():
+            r = str(meta.get("rel_path") or "")
+            if r == old_norm:
+                meta["rel_path"] = new_norm
+                updated += 1
+            elif r.startswith(old_prefix):
+                meta["rel_path"] = f"{new_norm}/{r[len(old_prefix):]}"
+                updated += 1
+        if updated:
+            self._save_workspace_tokens()
+        return updated
 
     def revoke_token(self, token: str) -> bool:
         removed = self._ws_tokens.pop(token, None) is not None
@@ -5280,11 +5681,12 @@ class DirectLinkStore:
         for tok, meta in list(self._ws_tokens.items()):
             exp = float(meta.get("expires_at") or 0)
             rel = str(meta.get("rel_path") or "")
+            is_pinned = bool(meta.get("pinned")) or is_workspace_pinned(self.config.data_dir, rel)
             valid_file = False
             with contextlib.suppress(PermissionError, OSError):
                 target = resolve_workspace_path(self.config.workspace_dir, rel)
                 valid_file = target.is_file()
-            if now >= exp or not valid_file:
+            if not valid_file or (not is_pinned and now >= exp):
                 self._ws_tokens.pop(tok, None)
                 ws_changed = True
                 removed += 1
@@ -5442,7 +5844,9 @@ class DirectLinkStore:
         ws_meta = self._ws_tokens.get(token)
         if ws_meta is not None:
             exp = float(ws_meta.get("expires_at") or 0)
-            if time.time() >= exp:
+            ws_rel = str(ws_meta.get("rel_path") or "")
+            ws_pinned = bool(ws_meta.get("pinned")) or is_workspace_pinned(self.config.data_dir, ws_rel)
+            if not ws_pinned and time.time() >= exp:
                 self._ws_tokens.pop(token, None)
                 self._save_workspace_tokens()
                 return web.Response(status=410, text="Enlace expirado.")

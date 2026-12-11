@@ -46,6 +46,9 @@ _MULTIPART_R_RE = re.compile(r"^(.+)\.r(\d{2})$", re.IGNORECASE)
 
 DEFAULT_WORKSPACE_TTL_HOURS: float = 48.0
 _TTL_FILENAME = "workspace_ttl.json"
+_PINS_FILENAME = "workspace_pins.json"
+_APK_EXTENSIONS = {".apk", ".xapk", ".apkm", ".apks"}
+_GAME_ARCHIVE_EXTRA_EXTS = {".iso", ".img", ".bin", ".exe", ".msi"}
 
 
 @dataclass(slots=True)
@@ -57,6 +60,8 @@ class WorkspaceEntry:
     is_archive: bool
     is_video: bool
     ttl_remaining_sec: int = 0
+    is_pinned: bool = False
+    category: str = "other"  # dir | apk | video | archive | other
 
 
 def unique_workspace_path(workspace_root: Path, filename: str) -> Path:
@@ -87,6 +92,80 @@ def unique_workspace_path(workspace_root: Path, filename: str) -> Path:
 def _ttl_file(data_dir: Path) -> Path:
     data_dir.mkdir(parents=True, exist_ok=True)
     return data_dir / _TTL_FILENAME
+
+
+def _pins_file(data_dir: Path) -> Path:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    return data_dir / _PINS_FILENAME
+
+
+def _norm_rel_posix(rel_path: str) -> str:
+    return (rel_path or "").strip().replace("\\", "/").strip("/")
+
+
+def load_workspace_pins(data_dir: Path) -> set[str]:
+    fp = _pins_file(data_dir)
+    if not fp.is_file():
+        return set()
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return set()
+        return {_norm_rel_posix(str(x)) for x in raw if _norm_rel_posix(str(x))}
+    except Exception:
+        return set()
+
+
+def _save_workspace_pins(data_dir: Path, pins: set[str]) -> None:
+    fp = _pins_file(data_dir)
+    tmp = fp.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps(sorted(pins), indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(fp)
+    except OSError as exc:
+        logger.debug("No se pudo guardar %s: %s", fp, exc)
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
+def is_workspace_pinned(data_dir: Path, rel_path: str) -> bool:
+    norm = _norm_rel_posix(rel_path)
+    if not norm:
+        return False
+    pins = load_workspace_pins(data_dir)
+    if norm in pins:
+        return True
+    parts = norm.split("/")
+    for i in range(1, len(parts)):
+        if "/".join(parts[:i]) in pins:
+            return True
+    return False
+
+
+def pin_workspace_path(workspace_root: Path, data_dir: Path, rel_path: str) -> str:
+    target = resolve_workspace_path(workspace_root, rel_path)
+    if not target.exists():
+        raise FileNotFoundError("El archivo solicitado no existe en /ls.")
+    norm = target.resolve().relative_to(workspace_root.resolve()).as_posix()
+    pins = load_workspace_pins(data_dir)
+    pins.add(norm)
+    _save_workspace_pins(data_dir, pins)
+    return norm
+
+
+def unpin_workspace_path(data_dir: Path, rel_path: str) -> None:
+    norm = _norm_rel_posix(rel_path)
+    if not norm:
+        return
+    pins = load_workspace_pins(data_dir)
+    prefix = f"{norm}/"
+    changed = False
+    for p in list(pins):
+        if p == norm or p.startswith(prefix):
+            pins.discard(p)
+            changed = True
+    if changed:
+        _save_workspace_pins(data_dir, pins)
 
 
 def load_workspace_ttl(data_dir: Path) -> dict[str, float]:
@@ -140,7 +219,7 @@ def register_workspace_ttl(
 
 
 def remove_workspace_ttl(data_dir: Path, rel_path: str) -> None:
-    norm = (rel_path or "").strip().replace("\\", "/").strip("/")
+    norm = _norm_rel_posix(rel_path)
     if not norm:
         return
     mapping = load_workspace_ttl(data_dir)
@@ -152,18 +231,96 @@ def remove_workspace_ttl(data_dir: Path, rel_path: str) -> None:
             changed = True
     if changed:
         _save_workspace_ttl(data_dir, mapping)
+    unpin_workspace_path(data_dir, norm)
+
+
+def rename_workspace_entry(
+    workspace_root: Path,
+    data_dir: Path,
+    old_rel_path: str,
+    new_name: str,
+) -> tuple[str, Path]:
+    """Renombra un archivo o carpeta dentro de /ls preservando extensión y metadatos (TTL y pin)."""
+    root = workspace_root.resolve()
+    old_target = resolve_workspace_path(root, old_rel_path)
+    if not old_target.exists():
+        raise FileNotFoundError("El elemento original ya no existe en /ls.")
+    old_rel = old_target.resolve().relative_to(root).as_posix()
+
+    raw_new = (new_name or "").strip()
+    if not raw_new or "/" in raw_new or "\\" in raw_new or raw_new in {".", ".."} or ".." in raw_new:
+        raise ValueError("Nombre inválido (no uses barras ni '..').")
+    clean_new = re.sub(r"[®™©]+", "", raw_new)
+    clean_new = re.sub(r"[:*?\"><|]+", " ", clean_new)
+    clean_new = "".join(c if c.isalnum() or c in " -_.()[]" else " " for c in clean_new)
+    clean_new = re.sub(r"_+", "_", clean_new)
+    clean_new = " ".join(clean_new.split()).strip(" .")
+    if not clean_new:
+        raise ValueError("El nombre nuevo no contiene caracteres válidos.")
+
+    if old_target.is_file() and old_target.suffix and not Path(clean_new).suffix:
+        clean_new = f"{clean_new}{old_target.suffix}"
+
+    new_target = (old_target.parent / clean_new).resolve()
+    try:
+        new_target.relative_to(root)
+    except ValueError as exc:
+        raise PermissionError("Ruta resultante fuera del espacio de trabajo permitido.") from exc
+
+    new_rel = new_target.relative_to(root).as_posix()
+    if new_target == old_target:
+        return new_rel, new_target
+    if new_target.exists():
+        raise FileExistsError(f"Ya existe un elemento llamado '{clean_new}' en esa carpeta.")
+
+    old_target.replace(new_target)
+
+    # Migrar TTL
+    ttl_map = load_workspace_ttl(data_dir)
+    ttl_changed = False
+    old_prefix = f"{old_rel}/"
+    for k in list(ttl_map.keys()):
+        if k == old_rel:
+            ttl_map[new_rel] = ttl_map.pop(k)
+            ttl_changed = True
+        elif k.startswith(old_prefix):
+            ttl_map[f"{new_rel}/{k[len(old_prefix):]}"] = ttl_map.pop(k)
+            ttl_changed = True
+    if ttl_changed:
+        _save_workspace_ttl(data_dir, ttl_map)
+
+    # Migrar Fijos
+    pins = load_workspace_pins(data_dir)
+    pins_changed = False
+    for p in list(pins):
+        if p == old_rel:
+            pins.discard(p)
+            pins.add(new_rel)
+            pins_changed = True
+        elif p.startswith(old_prefix):
+            pins.discard(p)
+            pins.add(f"{new_rel}/{p[len(old_prefix):]}")
+            pins_changed = True
+    if pins_changed:
+        _save_workspace_pins(data_dir, pins)
+
+    return new_rel, new_target
 
 
 def cleanup_expired_workspace_files(workspace_root: Path, data_dir: Path) -> int:
-    """Elimina archivos de /ls cuya ventana de 48h haya vencido y limpia el registro TTL."""
+    """Elimina archivos de /ls cuya ventana de 48h haya vencido (respetando pines) y limpia el registro TTL."""
     mapping = load_workspace_ttl(data_dir)
     if not mapping:
         return 0
+    pins = load_workspace_pins(data_dir)
     root = workspace_root.resolve()
     now = time.time()
     removed = 0
     changed = False
     for rel, expires_at in list(mapping.items()):
+        norm_rel = _norm_rel_posix(rel)
+        if norm_rel in pins or any(norm_rel.startswith(f"{p}/") for p in pins):
+            continue
         try:
             target = resolve_workspace_path(root, rel)
         except PermissionError:
@@ -220,6 +377,52 @@ def is_video_file(path: Path) -> bool:
     return path.suffix.lower() in VIDEO_EXTENSIONS
 
 
+def classify_workspace_entry(path: Path, is_dir: bool) -> str:
+    if is_dir:
+        return "dir"
+    suf = path.suffix.lower()
+    if suf in _APK_EXTENSIONS:
+        return "apk"
+    if is_video_file(path):
+        return "video"
+    if is_archive_file(path) or suf in _GAME_ARCHIVE_EXTRA_EXTS:
+        return "archive"
+    return "other"
+
+
+def filter_workspace_entries(entries: list[WorkspaceEntry], active_filter: str) -> list[WorkspaceEntry]:
+    flt = (active_filter or "all").strip().lower()
+    if flt == "all":
+        return list(entries)
+    if flt == "pinned":
+        return [e for e in entries if getattr(e, "is_pinned", False)]
+    if flt == "apk":
+        return [e for e in entries if getattr(e, "category", "") == "apk"]
+    if flt == "video":
+        return [e for e in entries if getattr(e, "is_video", False)]
+    if flt == "archive":
+        return [e for e in entries if getattr(e, "is_archive", False) or getattr(e, "category", "") == "archive"]
+    return list(entries)
+
+
+def get_workspace_usage_bytes(workspace_root: Path) -> tuple[int, int]:
+    """Devuelve (bytes_usados, cantidad_archivos) dentro de workspace_root."""
+    root = workspace_root.resolve()
+    if not root.exists():
+        return 0, 0
+    total_b = 0
+    total_f = 0
+    for r_dir, _, files in os.walk(root, followlinks=False):
+        for fn in files:
+            p = Path(r_dir) / fn
+            if p.is_symlink():
+                continue
+            with contextlib.suppress(OSError):
+                total_b += p.stat(follow_symlinks=False).st_size
+                total_f += 1
+    return total_b, total_f
+
+
 def list_workspace_dir(
     workspace_root: Path,
     rel_path: str = "",
@@ -230,6 +433,7 @@ def list_workspace_dir(
         return []
     root = workspace_root.resolve()
     ttl_map = load_workspace_ttl(data_dir) if data_dir is not None else {}
+    pins = load_workspace_pins(data_dir) if data_dir is not None else set()
     now = time.time()
     entries: list[WorkspaceEntry] = []
     with os.scandir(target) as it:
@@ -241,8 +445,9 @@ def list_workspace_dir(
             size = 0 if is_dir else item.stat(follow_symlinks=False).st_size
             rel_posix = p.relative_to(root).as_posix()
             rel = str(p.relative_to(root))
+            pinned = rel_posix in pins
             exp = ttl_map.get(rel_posix, 0.0)
-            rem_sec = max(0, int(exp - now)) if exp > now else 0
+            rem_sec = 0 if pinned else (max(0, int(exp - now)) if exp > now else 0)
             entries.append(
                 WorkspaceEntry(
                     name=item.name,
@@ -252,9 +457,11 @@ def list_workspace_dir(
                     is_archive=(not is_dir and is_archive_file(p)),
                     is_video=(not is_dir and is_video_file(p)),
                     ttl_remaining_sec=rem_sec,
+                    is_pinned=pinned,
+                    category=classify_workspace_entry(p, is_dir),
                 )
             )
-    entries.sort(key=lambda e: (not e.is_dir, e.name.lower()))
+    entries.sort(key=lambda e: (not e.is_dir, not e.is_pinned, e.name.lower()))
     return entries
 
 
