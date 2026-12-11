@@ -160,20 +160,6 @@ async def _fetch_gamezfull_html(url: str, *, referer: str = GAMEZFULL_BASE, time
     html_text = ""
     status_code = 0
 
-    try:
-        connector = net_guard.build_aiohttp_connector(limit=8)
-        timeout = aiohttp.ClientTimeout(total=timeout_sec, connect=10, sock_read=12)
-        async with aiohttp.ClientSession(connector=connector, timeout=timeout, headers=hdrs) as sess:
-            async with sess.get(safe_u, allow_redirects=True) as resp:
-                status_code = resp.status
-                raw = await resp.read()
-                html_text = raw.decode("utf-8", errors="replace")
-    except Exception as exc:
-        logger.debug("aiohttp Gamezfull falló (%s): %s", safe_u[:80], exc)
-
-    if status_code == 200 and html_text and not _is_cf_challenge(status_code, html_text):
-        return html_text
-
     if has_curl_cffi():
         def _curl_sync() -> tuple[int, str]:
             from curl_cffi import requests as cf_req  # type: ignore
@@ -188,6 +174,23 @@ async def _fetch_gamezfull_html(url: str, *, referer: str = GAMEZFULL_BASE, time
             if cf_html and len(cf_html) > len(html_text):
                 html_text = cf_html
                 status_code = cf_code
+
+    if status_code == 200 and html_text and not _is_cf_challenge(status_code, html_text):
+        return html_text
+
+    try:
+        connector = net_guard.build_aiohttp_connector(limit=8)
+        timeout = aiohttp.ClientTimeout(total=timeout_sec, connect=10, sock_read=12)
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout, headers=hdrs) as sess:
+            async with sess.get(safe_u, allow_redirects=True) as resp:
+                status_code = resp.status
+                raw = await resp.read()
+                html_text = raw.decode("utf-8", errors="replace")
+    except Exception as exc:
+        logger.debug("aiohttp Gamezfull falló (%s): %s", safe_u[:80], exc)
+
+    if status_code == 200 and html_text and not _is_cf_challenge(status_code, html_text):
+        return html_text
 
     if is_playwright_available():
         with contextlib.suppress(Exception):

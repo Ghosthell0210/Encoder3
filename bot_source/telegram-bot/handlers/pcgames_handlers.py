@@ -7,8 +7,8 @@ import logging
 import time
 from typing import Any
 
-from pyrogram import Client, filters
-from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from hydrogram import Client, filters
+from hydrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from core.gamezfull import (
     GamezfullDownloadOption,
@@ -250,21 +250,25 @@ def register_pcgames_handlers(app: Client) -> None:
 
         if action == "sel":
             if len(parts) < 4:
-                await query.answer("Datos inválidos", show_alert=True)
+                with contextlib.suppress(Exception):
+                    await query.answer("Datos inválidos", show_alert=True)
                 return
             search_id = parts[2]
             idx = int(parts[3])
             s_ctx = pending_pcgames_searches.get(search_id)
             if not s_ctx or idx >= len(s_ctx["results"]):
-                await query.answer("Juego no encontrado o expirado. Usa /pcgames de nuevo.", show_alert=True)
+                with contextlib.suppress(Exception):
+                    await query.answer("Juego no encontrado o expirado. Usa /pcgames de nuevo.", show_alert=True)
                 return
 
             item = s_ctx["results"][idx]
-            await query.answer(f"Obteniendo ficha de {item.title[:24]}...")
+            with contextlib.suppress(Exception):
+                await query.answer(f"Obteniendo ficha de {item.title[:24]}...")
             try:
                 details = await fetch_gamezfull_post(item.url)
                 if not details or not details.downloads:
-                    await query.answer("No se encontraron enlaces de descarga válidos para este juego.", show_alert=True)
+                    with contextlib.suppress(Exception):
+                        await query.message.reply_text("❌ No se encontraron enlaces de descarga válidos para este juego en Gamezfull.")
                     return
 
                 details_id = f"pgd_{int(time.time() * 1000) & 0xffffff}"
@@ -289,7 +293,8 @@ def register_pcgames_handlers(app: Client) -> None:
                 await query.message.edit_text(caption, reply_markup=kb)
             except Exception as exc:
                 logger.exception("Error al obtener ficha PC Games: %s", exc)
-                await query.answer(f"Error al obtener ficha: {exc}", show_alert=True)
+                with contextlib.suppress(Exception):
+                    await query.message.reply_text(f"⚠️ Error al obtener ficha de Gamezfull: {exc}")
             return
 
         if action == "nodec":
