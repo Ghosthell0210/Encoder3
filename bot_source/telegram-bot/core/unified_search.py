@@ -11,7 +11,6 @@ from core.animeflv import AnimeFLVSearchResult, search_animeflv
 from core.animeyt import AnimeYTSearchResult, search_animeyt
 from core.compucalitv import CompucaliSearchResult, search_compucalitv
 from core.donghua_search import DonghuaSearchResult, search_donghuas
-from core.gnula import GnulaSearchResult, search_gnula
 
 logger = logging.getLogger("hydrocompress.unified_search")
 
@@ -19,7 +18,6 @@ DONGHUA_SITES: frozenset[str] = frozenset({"seriesdonghua", "donghualife", "xian
 
 _SITE_BADGES: dict[str, str] = {
     "compucalitv": "🎬",
-    "gnula": "🎭",
     "animeyt": "🌸",
     "animeflv": "🍥",
     "seriesdonghua": "🐉",
@@ -29,7 +27,6 @@ _SITE_BADGES: dict[str, str] = {
 
 _SITE_LABELS: dict[str, str] = {
     "compucalitv": "CompucaliTV",
-    "gnula": "Gnula",
     "animeyt": "AnimeYT",
     "animeflv": "AnimeFLV",
     "seriesdonghua": "SeriesDonghua",
@@ -101,20 +98,18 @@ async def search_unified(
     source: str = "all",
     limit: int = 30,
 ) -> list[UnifiedSearchItem]:
-    """Busca en CompucaliTV, Gnula, AnimeYT, AnimeFLV y las 3 webs de Donghua en paralelo."""
+    """Busca en CompucaliTV, AnimeYT, AnimeFLV y las 3 webs de Donghua en paralelo."""
     clean_q = " ".join((query or "").split()).strip()
     if len(clean_q) < 2:
         return []
 
     want_ccv = source in {"all", "compucalitv"}
-    want_gnu = source in {"all", "gnula"}
     want_ayt = source in {"all", "animeyt"}
     want_afv = source in {"all", "animeflv"}
     want_dgh = source in {"all", "donghuas"} or source in DONGHUA_SITES
     dgh_site = source if source in DONGHUA_SITES else "all"
 
     ccv_task = search_compucalitv(clean_q, limit=18) if want_ccv else asyncio.sleep(0, result=[])
-    gnu_task = search_gnula(clean_q, limit=18) if want_gnu else asyncio.sleep(0, result=[])
     ayt_task = search_animeyt(clean_q, limit=18) if want_ayt else asyncio.sleep(0, result=[])
     afv_task = search_animeflv(clean_q, limit=18) if want_afv else asyncio.sleep(0, result=[])
     dgh_task = (
@@ -123,9 +118,8 @@ async def search_unified(
         else asyncio.sleep(0, result=[])
     )
 
-    ccv_res, gnu_res, ayt_res, afv_res, dgh_res = await asyncio.gather(
+    ccv_res, ayt_res, afv_res, dgh_res = await asyncio.gather(
         ccv_task,
-        gnu_task,
         ayt_task,
         afv_task,
         dgh_task,
@@ -153,27 +147,6 @@ async def search_unified(
             )
     elif isinstance(ccv_res, Exception):
         logger.debug("Error buscando en CompucaliTV (%s): %s", clean_q, ccv_res)
-
-    gnu_items: list[UnifiedSearchItem] = []
-    if isinstance(gnu_res, list):
-        for r in gnu_res:
-            if not isinstance(r, GnulaSearchResult):
-                continue
-            gnu_items.append(
-                UnifiedSearchItem(
-                    source_site="gnula",
-                    item_id=f"gn_{r.post_id}",
-                    title=r.title,
-                    url=r.url,
-                    post_type=r.post_type or "movies",
-                    year=r.year,
-                    rating=r.rating,
-                    overview=r.overview,
-                    poster_url=r.poster_url,
-                )
-            )
-    elif isinstance(gnu_res, Exception):
-        logger.debug("Error buscando en Gnula (%s): %s", clean_q, gnu_res)
 
     ayt_items: list[UnifiedSearchItem] = []
     if isinstance(ayt_res, list):
@@ -244,7 +217,6 @@ async def search_unified(
     # Intercalar por relevancia y diversidad de fuente para que todos los catálogos brillen arriba
     all_buckets: list[list[UnifiedSearchItem]] = [
         ccv_items,
-        gnu_items,
         ayt_items,
         afv_items,
         dgh_buckets["seriesdonghua"],

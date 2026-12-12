@@ -120,25 +120,6 @@ except ImportError:
         return []
 
 try:
-    from core.gnula import (
-        fetch_gnula_post,
-        is_direct_gnula_player_url,
-        is_gnula_url,
-        plan_gnula_download_candidates,
-        rank_gnula_sources,
-    )
-except ImportError:
-    fetch_gnula_post = None  # type: ignore
-    def is_gnula_url(url: str) -> bool:  # type: ignore
-        return False
-    def is_direct_gnula_player_url(*args: Any, **kwargs: Any) -> bool:  # type: ignore
-        return False
-    def rank_gnula_sources(*args: Any, **kwargs: Any) -> tuple[list[str], list[str], list[str]]:  # type: ignore
-        return [], [], []
-    def plan_gnula_download_candidates(*args: Any, **kwargs: Any) -> list[tuple[str, str]]:  # type: ignore
-        return []
-
-try:
     from core.apk_stores import (
         build_apk_filename,
         fetch_apk_app_details,
@@ -1573,6 +1554,33 @@ async def _probe_host_folder(url: str, host: str, bin_dir: Path) -> UrlProbeResu
 async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
     """Inspecciona enlace vía extractores, HTTP HEAD, yt-dlp (+curl-cffi) y rescate Playwright Chromium."""
     url = _validate_external_url(url)
+    if is_gamezfull_url(url) and fetch_gamezfull_post is not None:
+        try:
+            gz_post = await fetch_gamezfull_post(url)
+        except Exception as exc:
+            logger.warning("Gamezfull falló en probe (%s): %s", url[:80], exc)
+            gz_post = None
+        if gz_post is not None:
+            gz_fname = build_gamezfull_filename(
+                gz_post.title,
+                release_tag=gz_post.release_tag,
+                ext=".rar",
+            )
+            return UrlProbeResult(
+                url=gz_post.url,
+                title=gz_post.title or "Gamezfull",
+                is_direct_file=True,
+                is_non_video=True,
+                filename=gz_fname,
+                extractor_key="gamezfull",
+                rescued_by_playwright=bool(gz_post.downloads),
+                poster_url=gz_post.poster_url or "",
+                overview=gz_post.overview or "",
+                genres=list(gz_post.genres or []),
+                languages=list(gz_post.languages or []),
+                servers=[opt.label for opt in gz_post.downloads],
+            )
+
     site_handler = get_site_handler(url)
     if site_handler is not None and getattr(site_handler, "handles_download", True):
         try:
@@ -1749,75 +1757,6 @@ async def probe_url_info(url: str, bin_dir: Path) -> UrlProbeResult:
             raise
         except Exception as exc:
             logger.debug("Probe dedicado AnimeFLV falló (%s): %s", url[:60], exc)
-
-    if is_gnula_url(url) and fetch_gnula_post is not None:
-        try:
-            gn_post = await fetch_gnula_post(url)
-            if gn_post is not None:
-                by_height_gnu: dict[int, UrlQualityOption] = {}
-                for dl in gn_post.downloads:
-                    fhost = identify_file_host(dl.url)
-                    if not fhost or fhost == "1fichier":
-                        continue
-                    h = dl.height or 720
-                    if h not in by_height_gnu:
-                        by_height_gnu[h] = UrlQualityOption(
-                            format_id=dl.url,
-                            height=h,
-                            label=f"{h}p",
-                            estimated_bytes=dl.size_bytes,
-                        )
-                for ps in gn_post.player_sources:
-                    if identify_file_host(ps.url) == "1fichier":
-                        continue
-                    h = ps.height or 720
-                    if h not in by_height_gnu:
-                        by_height_gnu[h] = UrlQualityOption(
-                            format_id=ps.url,
-                            height=h,
-                            label=f"{h}p",
-                        )
-                qualities_gnu = sorted(by_height_gnu.values(), key=lambda q: q.height, reverse=True)[:6]
-                audio_opts_gnu = [
-                    AudioTrackOption(lang_code=code, label=lbl)
-                    for code, lbl in (getattr(gn_post, "audio_options", None) or [])
-                ]
-                servers_gnu: list[str] = []
-                for dl in gn_post.downloads:
-                    fh = identify_file_host(dl.url)
-                    if fh and fh != "1fichier":
-                        lbl = fh.title()
-                        if lbl not in servers_gnu:
-                            servers_gnu.append(lbl)
-                for ps in gn_post.player_sources:
-                    lbl = (ps.label or "Embed").strip()
-                    if lbl and "1fichier" not in lbl.lower() and lbl not in servers_gnu:
-                        servers_gnu.append(lbl)
-                extra_gnu: dict[str, str] = {}
-                if getattr(gn_post, "parent_series_url", ""):
-                    extra_gnu["parent_series_url"] = str(gn_post.parent_series_url)
-                return UrlProbeResult(
-                    url=gn_post.url,
-                    title=gn_post.title or "Gnula",
-                    extractor_key="gnula",
-                    media_id=str(gn_post.post_id),
-                    qualities=qualities_gnu,
-                    audio_tracks=audio_opts_gnu,
-                    rescued_by_playwright=bool(qualities_gnu or gn_post.player_sources or gn_post.downloads),
-                    poster_url=getattr(gn_post, "poster_url", "") or "",
-                    overview=getattr(gn_post, "overview", "") or "",
-                    year=getattr(gn_post, "year", "") or "",
-                    original_title=getattr(gn_post, "original_title", "") or "",
-                    rating=getattr(gn_post, "rating", "") or "",
-                    genres=list(getattr(gn_post, "genres", None) or []),
-                    languages=[lbl for _, lbl in (getattr(gn_post, "audio_options", None) or []) if lbl],
-                    servers=servers_gnu,
-                    extra_meta=extra_gnu,
-                )
-        except ValueError:
-            raise
-        except Exception as exc:
-            logger.debug("Probe dedicado Gnula falló (%s): %s", url[:60], exc)
 
     if is_apk_store_url(url):
         try:
@@ -3363,9 +3302,14 @@ async def download_from_url(
             _ = is_dir_probe
         eff_size = eff_size or head_sz
         fallback_url_name = unquote(urlparse(target_u).path.rstrip("/").rsplit("/", 1)[-1])
+        chosen_raw_name = (
+            head_nm
+            if (not (ext_res and ext_res.filename) and head_nm and eff_hint.startswith("parte_"))
+            else (eff_hint or head_nm or fallback_url_name or "download.mp4")
+        )
         final_name = "".join(
             c if c.isalnum() or c in " -_.()[]" else "_"
-            for c in (eff_hint or head_nm or fallback_url_name or "download.mp4")
+            for c in chosen_raw_name
         ).strip(" .") or "download.mp4"
         out_file = target_dir / final_name
 
@@ -4611,212 +4555,6 @@ async def download_from_url(
             tail_afv = afv_errs[-1] if afv_errs else "sin fuentes disponibles"
             raise RuntimeError(f"No se pudo descargar '{afv_post.title}' desde AnimeFLV ({tail_afv}).")
 
-    if is_gnula_url(url) and fetch_gnula_post is not None:
-        gn_post = await fetch_gnula_post(url)
-        if gn_post is not None:
-            if (
-                gn_post.post_type == "serie"
-                and gn_post.episodes
-                and not gn_post.downloads
-                and not gn_post.player_sources
-            ):
-                raise RuntimeError(
-                    f"'{gn_post.title}' es una serie con {len(gn_post.episodes)} capítulo(s). "
-                    "Envía el enlace en el chat o ábrelo desde /buscar para elegir temporada y episodio."
-                )
-            filename_hint = filename_hint or f"{gn_post.title}.mp4"
-            excluded_gnu = {str(u).strip() for u in (excluded_source_urls or []) if str(u).strip()}
-            planned_gnu = [
-                (k, u)
-                for k, u in plan_gnula_download_candidates(
-                    gn_post,
-                    max_height=max_height,
-                    audio_lang=audio_lang,
-                )
-                if u.strip() not in excluded_gnu and identify_file_host(u) != "1fichier" and "1fichier." not in u.lower()
-            ]
-            ytdlp_gnu = await asyncio.to_thread(ensure_ytdlp, bin_dir)
-            gnu_errs: list[str] = []
-            broken_gnu_urls: set[str] = set()
-
-            async def _try_gnu_sniff_target(target_u: str, referer_u: str) -> Path | None:
-                try:
-                    inner = await sniff_web_media(target_u, bin_dir=bin_dir, timeout_sec=28.0)
-                    inner_hdrs = {**extra_headers, **inner.headers}
-                    if not any(k.lower() == "referer" for k in inner.headers):
-                        inner_hdrs["Referer"] = referer_u
-                    inner_ck = write_netscape_cookies(inner.cookies, dest_dir / "cookies_gnula.txt") if inner.cookies else None
-                    sorted_inner = await _sort_candidates_by_resolution_and_size(
-                        inner.media_urls, max_height=max_height, headers=inner_hdrs
-                    )
-                    non_audio = [u for u in sorted_inner if not _is_audio_only_hls_url(u)]
-                    if non_audio:
-                        sorted_inner = non_audio
-                    failed_cdn_families: set[str] = set()
-                    for m_u in sorted_inner[:4]:
-                        m_u = _validate_external_url(m_u)
-                        fam = _hls_cdn_family_key(m_u)
-                        if fam and fam in failed_cdn_families:
-                            continue
-                        if ytdlp_gnu:
-                            rc_m, f_m, err_m = await _run_ytdlp_download(
-                                ytdlp_gnu,
-                                m_u,
-                                dest_dir,
-                                cancel_event,
-                                max_height,
-                                inner_hdrs,
-                                cookies_file=inner_ck,
-                                on_progress=on_progress,
-                                audio_lang=audio_lang,
-                            )
-                            if rc_m == 0 and f_m is not None:
-                                return f_m
-                            if err_m:
-                                gnu_errs.append(err_m.splitlines()[-1][:120])
-                        resolved_m = _validate_external_url(
-                            await _resolve_hls_variant_for_height(m_u, inner_hdrs, max_height)
-                        )
-                        ff_m = await _ffmpeg_stream_copy_download(
-                            resolved_m,
-                            dest_dir / f"{Path(filename_hint).stem or 'gnula'}.mp4",
-                            inner_hdrs,
-                            cancel_event,
-                        )
-                        if ff_m is not None:
-                            return ff_m
-                        if any(tok in resolved_m.lower() for tok in (".m3u8", "master.txt", "playlist")):
-                            hls_m = await _curl_cffi_hls_download(
-                                resolved_m,
-                                dest_dir / f"{Path(filename_hint).stem or 'gnula'}.mp4",
-                                inner_hdrs,
-                                cancel_event,
-                                on_progress=on_progress,
-                            )
-                            if hls_m is not None:
-                                return hls_m
-                        if fam:
-                            failed_cdn_families.add(fam)
-                except (JobCancelledError, ValueError):
-                    raise
-                except Exception as exc:
-                    gnu_errs.append(str(exc)[:120])
-                return None
-
-            async def _try_gnu_host(host_u: str) -> Path | None:
-                norm_hu = host_u.strip()
-                if norm_hu in broken_gnu_urls or identify_file_host(norm_hu) == "1fichier" or "1fichier." in norm_hu.lower():
-                    return None
-                try:
-                    await _emit_stage(f"Probando servidor {format_compucali_provider_label('', host_u)}...")
-                    if is_mega_url(host_u):
-                        return await download_mega_url(
-                            _validate_external_url(host_u), dest_dir, cancel_event, on_progress, bin_dir
-                        )
-                    return await _download_host_with_recovery(
-                        host_u,
-                        host_hint=identify_file_host(host_u),
-                        cur_headers=extra_headers,
-                        cur_filename_hint=filename_hint or "gnula.mp4",
-                    )
-                except (JobCancelledError, ValueError):
-                    raise
-                except Exception as exc:
-                    err_cat, _ = classify_download_error(exc)
-                    if err_cat == "not_found":
-                        broken_gnu_urls.add(norm_hu)
-                        gnu_errs.append(
-                            f"{format_compucali_provider_label('', host_u)}: archivo eliminado o no encontrado (404)"
-                        )
-                    else:
-                        gnu_errs.append(f"{format_compucali_provider_label('', host_u)}: {str(exc)[:100]}")
-                    return None
-
-            async def _try_gnu_embed(embed_u: str) -> Path | None:
-                if embed_u.strip() in broken_gnu_urls or identify_file_host(embed_u) == "1fichier":
-                    return None
-                if is_mega_url(embed_u):
-                    mega_u = re.sub(r"/embed/", "/file/", embed_u, count=1)
-                    try:
-                        return await download_mega_url(
-                            _validate_external_url(mega_u), dest_dir, cancel_event, on_progress, bin_dir
-                        )
-                    except (JobCancelledError, ValueError):
-                        raise
-                    except Exception as exc:
-                        if classify_download_error(exc)[0] == "not_found":
-                            broken_gnu_urls.add(embed_u.strip())
-                        gnu_errs.append(f"Mega: {str(exc)[:100]}")
-                        return None
-                emb_hdrs = {**extra_headers, "Referer": gn_post.url}
-                if is_direct_gnula_player_url(embed_u, gn_post):
-                    try:
-                        direct_u = _validate_external_url(embed_u)
-                        ext_p = Path(urlparse(direct_u).path).suffix.lower()
-                        if ext_p not in {".mp4", ".mkv", ".webm", ".mov", ".m4v"}:
-                            ext_p = ".mp4"
-                        out_fn = f"{Path(filename_hint).stem or 'gnula'}{ext_p}"
-                        out_p = await _stream_direct_http_or_curl(
-                            direct_u, dest_dir / out_fn, emb_hdrs, cancel_event, 0, on_progress
-                        )
-                        if out_p is not None and out_p.is_file():
-                            return out_p
-                    except (JobCancelledError, ValueError):
-                        raise
-                    except Exception as exc:
-                        if classify_download_error(exc)[0] == "not_found":
-                            broken_gnu_urls.add(embed_u.strip())
-                        gnu_errs.append(str(exc)[:120])
-                if ytdlp_gnu:
-                    for imp in (False, True) if has_curl_cffi() else (False,):
-                        rc_e, f_e, err_e = await _run_ytdlp_download(
-                            ytdlp_gnu,
-                            embed_u,
-                            dest_dir,
-                            cancel_event,
-                            max_height,
-                            emb_hdrs,
-                            impersonate=imp,
-                            on_progress=on_progress,
-                            audio_lang=audio_lang,
-                        )
-                        if rc_e == 0 and f_e is not None:
-                            return f_e
-                        if err_e:
-                            low_ee = err_e.lower()
-                            if "unsupported url" not in low_ee:
-                                gnu_errs.append(err_e.splitlines()[-1][:120])
-                            if any(tok in low_ee for tok in ("404", "not found", "removed")):
-                                broken_gnu_urls.add(embed_u.strip())
-                                break
-                            if not imp and "unsupported url" in low_ee:
-                                break
-                return await _try_gnu_sniff_target(embed_u, gn_post.url)
-
-            hosts_tried = 0
-            embeds_tried = 0
-            for cand_kind, cand_u in planned_gnu:
-                if cand_kind == "host":
-                    if hosts_tried >= 8:
-                        continue
-                    hosts_tried += 1
-                    res = await _try_gnu_host(cand_u)
-                else:
-                    if embeds_tried >= 6:
-                        continue
-                    embeds_tried += 1
-                    await _emit_stage(f"Probando reproductor {format_compucali_provider_label('', cand_u)}...")
-                    res = await _try_gnu_embed(cand_u)
-                if res is not None:
-                    return _apply_curated_filename(res, gn_post.title, filename_hint)
-
-            page_sniff_res = await _try_gnu_sniff_target(gn_post.url, gn_post.url)
-            if page_sniff_res is not None:
-                return _apply_curated_filename(page_sniff_res, gn_post.title, filename_hint)
-
-            tail_gnu = gnu_errs[-1] if gnu_errs else "sin fuentes disponibles"
-            raise RuntimeError(f"No se pudo descargar '{gn_post.title}' desde Gnula ({tail_gnu}).")
-
     if is_apk_store_url(url):
         await _emit_stage("Resolviendo paquete APK/XAPK en la tienda...")
         clean_hint = filename_hint.strip() if filename_hint else ""
@@ -4958,6 +4696,7 @@ async def download_from_url(
             async def _extract_gamezfull_archive(
                 arc_path: Path,
                 cleanup_dir: Path | None = None,
+                extra_files: list[Path] | None = None,
             ) -> tuple[Path | None, str]:
                 await _emit_stage("Descomprimiendo juego PC...")
                 ext_dir = dest_dir / f"gz_ext_{secrets.token_hex(3)}"
@@ -5029,6 +4768,17 @@ async def download_from_url(
                         raise JobCancelledError("Descarga cancelada durante descompresión.")
                     try:
                         await extract_archive(arc_path, ext_dir, bin_dir, password=pw_try)
+                        for extra_f in extra_files or ():
+                            if not extra_f.exists() or extra_f == arc_path:
+                                continue
+                            if is_archive_file(extra_f):
+                                sub_ext = ext_dir / (extra_f.stem[:40] or "extra")
+                                sub_ext.mkdir(parents=True, exist_ok=True)
+                                with contextlib.suppress(Exception):
+                                    await extract_archive(extra_f, sub_ext, bin_dir, password=pw_try)
+                            else:
+                                with contextlib.suppress(OSError):
+                                    shutil.copy2(str(extra_f), str(ext_dir / extra_f.name))
                         out_game, collect_err = _collect_extracted_game()
                         if out_game is not None:
                             _cleanup_gz()
@@ -5142,7 +4892,14 @@ async def download_from_url(
                                     else:
                                         await on_progress(db, tb, sb)
 
-                                p_hint = Path(unquote(urlparse(part_u).path)).name or f"parte_{idx_p:02d}.rar"
+                                raw_path_parts = [seg for seg in urlparse(part_u).path.split("/") if seg]
+                                if raw_path_parts and raw_path_parts[-1].lower() == "file" and len(raw_path_parts) >= 2:
+                                    raw_p_name = unquote(raw_path_parts[-2])
+                                elif raw_path_parts:
+                                    raw_p_name = unquote(raw_path_parts[-1])
+                                else:
+                                    raw_p_name = ""
+                                p_hint = raw_p_name if "." in raw_p_name else f"parte_{idx_p:02d}.rar"
                                 if is_mega_url(part_u):
                                     p_dl = await download_mega_url(
                                         _validate_external_url(part_u),
@@ -5165,8 +4922,30 @@ async def download_from_url(
                                     p_dl.unlink(missing_ok=True)
                                     raise HtmlInsteadOfFileError(f"la parte {idx_p}/{total_p} devolvió HTML")
                                 part_files.append(p_dl)
+                            def _arc_priority(p: Path) -> tuple[int, int, str]:
+                                low_n = p.name.lower()
+                                is_vol1 = 0 if re.search(r"(?:\.part0*1(?:\.rar|\.exe)?|\.001|\.r00)$", low_n) else 1
+                                is_aux = 1 if re.search(r"(?:^|[\W_])(crack|fix|parche|patch|trainer)(?:$|[\W_])", low_n) else 0
+                                return (is_aux, is_vol1, low_n)
+
+                            part_files.sort(key=_arc_priority)
                             first_arc = next((p for p in part_files if is_archive_file(p)), part_files[0])
-                            ext_out, ext_err = await _extract_gamezfull_archive(first_arc, cleanup_dir=parts_dir)
+                            main_base = re.sub(r"(?:\.part0*\d+|\.\d{3}|\.r\d{2})$", "", first_arc.stem, flags=re.IGNORECASE).lower()
+                            extra_arcs = [
+                                p
+                                for p in part_files
+                                if p != first_arc
+                                and re.sub(r"(?:\.part0*\d+|\.\d{3}|\.r\d{2})$", "", p.stem, flags=re.IGNORECASE).lower() != main_base
+                                and (
+                                    not is_archive_file(p)
+                                    or not re.search(r"(?:\.part0*\d+|\.\d{3}|\.r\d{2})$", p.name, re.IGNORECASE)
+                                )
+                            ]
+                            ext_out, ext_err = await _extract_gamezfull_archive(
+                                first_arc,
+                                cleanup_dir=parts_dir,
+                                extra_files=extra_arcs or None,
+                            )
                             if ext_out is not None:
                                 return _apply_gz_filename(ext_out)
                             raise RuntimeError(ext_err or "no se pudo descomprimir el juego multiparte")

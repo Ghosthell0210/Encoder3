@@ -1305,10 +1305,9 @@ def build_unified_search_keyboard(
         [
             InlineKeyboardButton(_src_lbl("all", "Todo"), callback_data=f"uni:flt:{search_id}:all"),
             InlineKeyboardButton(_src_lbl("compucalitv", "Compucali"), callback_data=f"uni:flt:{search_id}:compucalitv"),
-            InlineKeyboardButton(_src_lbl("gnula", "🎭 Gnula"), callback_data=f"uni:flt:{search_id}:gnula"),
+            InlineKeyboardButton(_src_lbl("animeyt", "AnimeYT"), callback_data=f"uni:flt:{search_id}:animeyt"),
         ],
         [
-            InlineKeyboardButton(_src_lbl("animeyt", "AnimeYT"), callback_data=f"uni:flt:{search_id}:animeyt"),
             InlineKeyboardButton(_src_lbl("animeflv", "AnimeFLV"), callback_data=f"uni:flt:{search_id}:animeflv"),
             InlineKeyboardButton(
                 f"{'✅ ' if donghua_active else ''}🐉 Donghuas",

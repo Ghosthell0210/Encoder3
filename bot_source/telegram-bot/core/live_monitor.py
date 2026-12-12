@@ -23,12 +23,6 @@ from core.animeyt import (
     is_animeyt_url,
 )
 from core.compucalitv import is_compucalitv_series_url, is_compucalitv_url
-from core.gnula import (
-    build_gnula_series_catalog,
-    fetch_gnula_post,
-    is_gnula_url,
-    parse_gnula_episode_parts,
-)
 from core.database import Database, WatchedChannelRecord, make_canonical_item_key
 from core.ffmpeg_engine import CompressionOptions
 from core.queue_manager import ActionKind, CompressionJob, QueueManager
@@ -58,7 +52,6 @@ def is_series_watch_url(url: str) -> bool:
     return bool(
         is_animeyt_url(clean)
         or is_animeflv_url(clean)
-        or is_gnula_url(clean)
         or is_compucalitv_series_url(clean)
         or is_likely_series_url(clean)
     )
@@ -194,19 +187,6 @@ class LiveChannelMonitor:
                 overview = getattr(afv_post, "overview", "") or ""
                 cat = build_animeflv_series_catalog(afv_post)
                 return cat, poster_url, overview
-        if is_gnula_url(url):
-            gn_kind, _, _, _, gn_parent = parse_gnula_episode_parts(url)
-            gn_post = await fetch_gnula_post(url)
-            target_parent = (getattr(gn_post, "parent_series_url", "") if gn_post else "") or gn_parent
-            if gn_kind == "episode" and target_parent:
-                parent_post = await fetch_gnula_post(target_parent)
-                if parent_post is not None and parent_post.episodes:
-                    gn_post = parent_post
-            if gn_post is not None:
-                poster_url = getattr(gn_post, "poster_url", "") or ""
-                overview = getattr(gn_post, "overview", "") or ""
-                cat = build_gnula_series_catalog(gn_post)
-                return cat, poster_url, overview
         cat = await extract_series_catalog(url, bin_dir=self.config.bin_dir)
         if cat is not None:
             poster_url = poster_url or getattr(cat, "poster_url", "") or ""
@@ -309,11 +289,7 @@ class LiveChannelMonitor:
                     else (
                         "animeflv"
                         if is_animeflv_url(ch.channel_url)
-                        else (
-                            "gnula"
-                            if is_gnula_url(ch.channel_url)
-                            else ("compucalitv" if is_compucalitv_url(ch.channel_url) else "series")
-                        )
+                        else ("compucalitv" if is_compucalitv_url(ch.channel_url) else "series")
                     )
                 ),
             }

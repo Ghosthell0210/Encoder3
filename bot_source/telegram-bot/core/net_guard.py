@@ -496,6 +496,18 @@ def get_cookie_list_for_url(url: str) -> list[dict[str, Any]]:
     return _NET_GUARD.get_cookie_list_for_url(url)
 
 
+def build_aiohttp_connector(
+    *,
+    limit: int = 12,
+    ttl_dns_cache: int = 300,
+    **kwargs: Any,
+) -> Any:
+    """Construye un aiohttp.TCPConnector optimizado con caché DNS compartida."""
+    if not hasattr(aiohttp, "TCPConnector"):
+        return None
+    return aiohttp.TCPConnector(limit=max(1, int(limit)), ttl_dns_cache=max(0, int(ttl_dns_cache)), **kwargs)
+
+
 async def test_proxy_connectivity(proxy_url: str, timeout_sec: float = 8.0) -> tuple[bool, int, str]:
     """Prueba conectividad real de un proxy y devuelve (ok, latencia_ms, detalle_sanitizado)."""
     valid_proxy = validate_proxy_url(proxy_url)

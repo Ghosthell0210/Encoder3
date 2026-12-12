@@ -107,7 +107,6 @@ from sites.animeflv import AnimeFLVHandler
 from sites.animeyt import AnimeYTHandler
 from sites.compucalitv import CompucaliTVHandler
 from sites.gamezfull_site import GamezfullHandler
-from sites.gnula import GnulaHandler
 from sites.registry import register_site_handler
 from sites.seriesdonghua import SeriesDonghuaHandler
 from sites.xiansear import XiansearHandler
@@ -121,7 +120,7 @@ logger = logging.getLogger("hydrocompress")
 
 USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("start", "Inicio rápido y menú principal"),
-    BotCommand("buscar", "Buscar en CompucaliTV, Gnula, AnimeYT, AnimeFLV y Donghuas"),
+    BotCommand("buscar", "Buscar en CompucaliTV, AnimeYT, AnimeFLV y Donghuas"),
     BotCommand("anime", "Buscar anime en AnimeYT y AnimeFLV"),
     BotCommand("apk", "Buscar y descargar APKs (Uptodown y APKPure)"),
     BotCommand("pcgames", "Buscar y descargar juegos de PC (Gamezfull)"),
@@ -429,13 +428,12 @@ async def main() -> None:
         live_monitor=live_monitor,
         direct_store=direct_store,
     )
-    register_pcgames_handlers(app)
+    register_pcgames_handlers(app, config, db, queue_mgr)
     register_site_handler(SeriesDonghuaHandler())
     register_site_handler(XiansearHandler())
     register_site_handler(CompucaliTVHandler())
     register_site_handler(AnimeYTHandler())
     register_site_handler(AnimeFLVHandler())
-    register_site_handler(GnulaHandler())
     register_site_handler(GamezfullHandler())
 
     await direct_store.start()

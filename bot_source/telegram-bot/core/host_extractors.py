@@ -124,6 +124,7 @@ def identify_file_host(url: str) -> str | None:
         "videoapp.cc": "videoapp",
         "megaup.net": "megaup",
         "megaup.to": "megaup",
+        "vikingfile.com": "vikingfile",
     }
     for domain, label in mapping.items():
         if host == domain or host.endswith(f".{domain}"):
@@ -774,7 +775,10 @@ async def _extract_gdrive(url: str) -> ExtractedHostLink:
     if not file_id:
         raise RuntimeError("No se encontró el ID del archivo en Google Drive.")
     direct = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
-    return ExtractedHostLink(host="gdrive", direct_url=direct, filename=f"gdrive_{file_id}.mp4")
+    return ExtractedHostLink(host="gdrive", direct_url=direct, filename="")
+
+async def _extract_vikingfile(url: str) -> ExtractedHostLink:
+    raise BrowserDownloadRequiredError("VikingFile requiere navegador Chromium para resolver la descarga.")
 
 
 async def _extract_dropbox(url: str) -> ExtractedHostLink:
@@ -1299,6 +1303,8 @@ async def resolve_host_link(url: str) -> ExtractedHostLink | None:
             res = await _extract_bunkr(url)
         elif host == "mega":
             res = await _extract_mega(url)
+        elif host == "vikingfile":
+            res = await _extract_vikingfile(url)
         else:
             res = await _extract_generic_host(url, host)
         record_host_result(host, True)
