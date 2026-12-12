@@ -215,6 +215,7 @@ _FILE_SPECIFIC_HINTS: tuple[tuple[str, str], ...] = (
     ("core/compucalitv.py", "🎬 CompucaliTV: extracción de enlaces, calidad y fichas"),
     ("core/animeyt.py", "🌸 AnimeYT: episodios, idiomas y buscador"),
     ("core/animeflv.py", "🍥 AnimeFLV: catálogo de episodios y servidores"),
+    ("core/gnula.py", "🎭 Gnula: películas, series, episodios y multi-idioma"),
     ("core/gofile_browser.py", "🌐 Respaldo Chromium para GoFile, MegaUp y Transfer.it"),
     ("core/host_extractors.py", "🔗 Extractores de servidores de descarga"),
     ("core/uploader.py", "⬇️⬆️ Motor de descargas, subidas y enlaces directos"),

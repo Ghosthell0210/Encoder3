@@ -95,6 +95,28 @@ except ImportError:
         return "", ""
 
 try:
+    from core.gnula import (
+        GnulaSearchResult,
+        build_gnula_series_catalog,
+        fetch_gnula_post,
+        is_gnula_url,
+        parse_gnula_episode_parts,
+        parse_gnula_url,
+        search_gnula,
+    )
+except ImportError:
+    GnulaSearchResult = Any  # type: ignore
+    build_gnula_series_catalog = None  # type: ignore
+    fetch_gnula_post = None  # type: ignore
+    search_gnula = None  # type: ignore
+    def is_gnula_url(url: str) -> bool:  # type: ignore
+        return False
+    def parse_gnula_url(url: str) -> tuple[str, str]:  # type: ignore
+        return "", ""
+    def parse_gnula_episode_parts(url: str) -> tuple[str, str, int | None, int | None, str]:  # type: ignore
+        return "", "", None, None, ""
+
+try:
     from core.apk_stores import (
         ApkAppDetails,
         ApkSearchResult,
@@ -755,6 +777,17 @@ def register_user_handlers(
             return
 
         url = parts[0].strip()
+        if is_gnula_url(url):
+            gn_kind, _, _, _, gn_parent = parse_gnula_episode_parts(url)
+            if gn_kind == "episode":
+                resolved_parent = gn_parent
+                if fetch_gnula_post is not None:
+                    with contextlib.suppress(Exception):
+                        gn_p = await fetch_gnula_post(url)
+                        if gn_p is not None and getattr(gn_p, "parent_series_url", ""):
+                            resolved_parent = str(gn_p.parent_series_url).strip()
+                if resolved_parent:
+                    url = resolved_parent
         post_action = "compress" if any(p.lower() in {"comp", "compress", "comprimir"} for p in parts[1:]) else "raw"
         max_h = None
         for p in parts[1:]:
@@ -1645,6 +1678,7 @@ def register_user_handlers(
             and not is_torrent_url(url)
             and not is_animeyt_url(url)
             and not is_animeflv_url(url)
+            and not is_gnula_url(url)
             and not is_non_video_file("", url)
         )
         if wait_msg is None:
@@ -1895,6 +1929,72 @@ def register_user_handlers(
                     )
                     return
 
+        if is_gnula_url(url) and fetch_gnula_post is not None:
+            with contextlib.suppress(Exception):
+                gn_post = await fetch_gnula_post(url)
+                if gn_post is not None:
+                    if not meta_hint.get("poster_url") and getattr(gn_post, "poster_url", ""):
+                        meta_hint["poster_url"] = gn_post.poster_url
+                    if not meta_hint.get("overview") and getattr(gn_post, "overview", ""):
+                        meta_hint["overview"] = gn_post.overview
+                    if not meta_hint.get("year") and getattr(gn_post, "year", ""):
+                        meta_hint["year"] = gn_post.year
+                    if not meta_hint.get("rating") and getattr(gn_post, "rating", ""):
+                        meta_hint["rating"] = gn_post.rating
+                    if not meta_hint.get("original_title") and getattr(gn_post, "original_title", ""):
+                        meta_hint["original_title"] = gn_post.original_title
+                    if not meta_hint.get("genres") and getattr(gn_post, "genres", None):
+                        meta_hint["genres"] = list(gn_post.genres)
+                    if not meta_hint.get("languages") and getattr(gn_post, "audio_options", None):
+                        meta_hint["languages"] = [lbl for _, lbl in gn_post.audio_options if lbl]
+                    if not meta_hint.get("parent_series_url") and getattr(gn_post, "parent_series_url", ""):
+                        meta_hint["parent_series_url"] = gn_post.parent_series_url
+                    meta_hint.setdefault("source_site", "gnula")
+                if (
+                    gn_post is not None
+                    and gn_post.episodes
+                    and not gn_post.player_sources
+                    and not gn_post.downloads
+                    and build_gnula_series_catalog is not None
+                ):
+                    gn_catalog = build_gnula_series_catalog(gn_post)
+                    if gn_catalog and gn_catalog.seasons:
+                        await _present_series_catalog(
+                            wait,
+                            user_id,
+                            user_label,
+                            chat_id,
+                            opts,
+                            gn_catalog,
+                            source_url=url,
+                            poster_url=str(meta_hint.get("poster_url") or ""),
+                            overview=str(meta_hint.get("overview") or ""),
+                            year=str(meta_hint.get("year") or ""),
+                            rating=str(meta_hint.get("rating") or ""),
+                            source_site="gnula",
+                            genres=list(meta_hint.get("genres") or []),
+                            languages=list(meta_hint.get("languages") or []),
+                            anchor_msg=anchor_msg,
+                        )
+                        return
+
+                if (
+                    gn_post is not None
+                    and gn_post.post_type == "serie"
+                    and not gn_post.episodes
+                    and not gn_post.player_sources
+                    and not gn_post.downloads
+                ):
+                    await safe_edit_panel(
+                        wait,
+                        f"📺 **Serie sin capítulos ni enlaces en Gnula**\n"
+                        f"`{DIVIDER}`\n"
+                        f"├ **Título:** `{safe_code(gn_post.title, 56, fallback='Serie')}`\n"
+                        f"├ **Estado:** `Gnula aún no tiene episodios ni enlaces publicados para esta ficha.`\n"
+                        f"└ Prueba buscarla en **CompucaliTV** (`/buscar`) o inténtalo más tarde.",
+                    )
+                    return
+
         if is_apk_store_url(url) and fetch_apk_app_details is not None:
             shown_apk = await _show_apk_details(
                 anchor_msg,
@@ -1947,6 +2047,7 @@ def register_user_handlers(
                 not likely_series
                 and not (is_animeyt_url(url) and parse_animeyt_url(url)[0] in {"anime", "episodio", "capitulo"})
                 and not (is_animeflv_url(url) and parse_animeflv_url(url)[0] == "ver")
+                and not (is_gnula_url(url) and parse_gnula_url(url)[0] in {"episode", "pelicula"})
             ):
                 with contextlib.suppress(Exception):
                     catalog = await extract_series_catalog(url, bin_dir=config.bin_dir)
@@ -2005,6 +2106,7 @@ def register_user_handlers(
         parent_series_url = str(
             (getattr(resolved_ccv_post, "series_url", "") if resolved_ccv_post else "")
             or meta_hint.get("parent_series_url")
+            or (getattr(probe, "extra_meta", None) or {}).get("parent_series_url")
             or ""
         ).strip()
         pending_urls[job_id] = {
@@ -2089,6 +2191,7 @@ def register_user_handlers(
             is_compucalitv_url(url)
             or is_animeyt_url(url)
             or is_animeflv_url(url)
+            or is_gnula_url(url)
             or bool(genres_val or langs_val or servers_val or (poster_val and overview_val))
         )
         if show_ficha:
@@ -2096,7 +2199,11 @@ def register_user_handlers(
             pt_ficha = (
                 "animes"
                 if is_animeyt_url(url) or is_animeflv_url(url) or "/anime" in url_l
-                else ("episodes" if "/episodio" in url_l else ("tvshows" if "/series/" in url_l else "movies"))
+                else (
+                    "episodes"
+                    if "/episodio" in url_l or "/ver-episode" in url_l or "/episode/" in url_l
+                    else ("tvshows" if "/series/" in url_l or "/ver-serie" in url_l or "/serie/" in url_l else "movies")
+                )
             )
             ficha_post = SimpleNamespace(
                 title=probe.title or resolved_fname,
@@ -2226,8 +2333,9 @@ def register_user_handlers(
         start = safe_page * per_page
         page_items = filtered[start : start + per_page]
         src_lbl = {
-            "all": "Todo (Cine, Anime y Donghuas)",
+            "all": "Todo (Cine, Series, Anime y Donghuas)",
             "compucalitv": "CompucaliTV",
+            "gnula": "Gnula",
             "animeyt": "AnimeYT",
             "animeflv": "AnimeFLV",
             "donghuas": "Donghuas (3 webs)",
@@ -2259,13 +2367,13 @@ def register_user_handlers(
             return
         wait = await safe_reply_text(
             message,
-            f"🔎 **Buscando `{safe_code(clean_q, 48)}` en CompucaliTV, AnimeYT, AnimeFLV y Donghuas...**",
+            f"🔎 **Buscando `{safe_code(clean_q, 48)}` en CompucaliTV, Gnula, AnimeYT, AnimeFLV y Donghuas...**",
         )
         items = await search_unified(clean_q, source="all", limit=30)
         if not items:
             await safe_edit_text(
                 wait,
-                f"❌ No encontré resultados para `{safe_code(clean_q, 48)}` en CompucaliTV, AnimeYT, AnimeFLV ni Donghuas.\n"
+                f"❌ No encontré resultados para `{safe_code(clean_q, 48)}` en CompucaliTV, Gnula, AnimeYT, AnimeFLV ni Donghuas.\n"
                 "Prueba con una palabra clave más corta o el título original.",
             )
             return
@@ -2299,7 +2407,7 @@ def register_user_handlers(
             awaiting_search_users.add(message.from_user.id)
             await safe_reply_text(
                 message,
-                "🔎 **Buscador Unificado (CompucaliTV + AnimeYT + AnimeFLV + Donghuas)**\n"
+                "🔎 **Buscador Unificado (CompucaliTV + Gnula + AnimeYT + AnimeFLV + Donghuas)**\n"
                 f"`{DIVIDER}`\n"
                 "Envíame ahora el **nombre de la película, serie, anime o donghua** que quieres buscar "
                 "(o usa `/buscar nombre`, `/cancel` para cancelar).",
@@ -3583,7 +3691,7 @@ def register_user_handlers(
                 job_opts.preferred_audio_lang = selected_alang
             direct_vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v"}
             safe_ext = Path(safe_title).suffix.lower()
-            is_curated_site = str(ctx_obj.get("extractor_key") or "").lower() in {"compucalitv", "animeyt", "animeflv"}
+            is_curated_site = str(ctx_obj.get("extractor_key") or "").lower() in {"compucalitv", "animeyt", "animeflv", "gnula"}
             preserve_name = is_non_video or is_curated_site
             if is_non_video:
                 max_h = None
@@ -3789,7 +3897,7 @@ def register_user_handlers(
             job_opts.preferred_audio_lang = selected_alang
         direct_vid_exts = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m4v"}
         safe_ext = Path(safe_title).suffix.lower()
-        is_curated_site = str(ctx.get("extractor_key") or "").lower() in {"compucalitv", "animeyt", "animeflv"}
+        is_curated_site = str(ctx.get("extractor_key") or "").lower() in {"compucalitv", "animeyt", "animeflv", "gnula"}
         preserve_name = is_non_video or is_curated_site
         if is_non_video:
             eff_h = None

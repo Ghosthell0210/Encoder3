@@ -42,6 +42,7 @@ KNOWN_SERIES_HOSTS = (
     "animedao",
     "luciferdonghua",
     "myanime",
+    "gnula.cc",
 )
 
 _EPISODE_PATH_RE = re.compile(
@@ -80,7 +81,7 @@ _PAGINATION_RE = re.compile(
 )
 
 _CLEAN_SITE_SUFFIX_RE = re.compile(
-    r"(?:\s*(?:\||–|—|-|·)\s*(?:seriesdonghua|donghualife|xiansear|ver\s+online|ver\s+donghua|sub\s+espa[ñn]ol|sub\s+esp|hd|online|anime|donghua).*$"
+    r"(?:\s*(?:\||–|—|-|·)\s*(?:seriesdonghua|donghualife|xiansear|gnula|ver\s+online|ver\s+donghua|sub\s+espa[ñn]ol|sub\s+esp|hd|online|anime|donghua).*$"
     r"|\s+(?:sub\s+espa[ñn]ol|sub\s+esp)\s*$)",
     re.IGNORECASE,
 )
@@ -114,6 +115,7 @@ _GENERIC_HEADINGS = {
     "donghualife",
     "seriesdonghua",
     "xiansear",
+    "gnula",
     "serie",
     "series",
     "anime",
@@ -1184,6 +1186,42 @@ async def extract_series_catalog(
         ayt_cat.poster_url = getattr(ayt_post, "poster_url", "") or ""
         ayt_cat.overview = getattr(ayt_post, "overview", "") or ""
         return ayt_cat
+
+    from core.gnula import (
+        build_gnula_series_catalog,
+        clear_gnula_cache,
+        fetch_gnula_post,
+        is_gnula_url,
+        parse_gnula_episode_parts,
+    )
+
+    if is_gnula_url(url):
+        gn_kind, _, _, _, gn_parent = parse_gnula_episode_parts(url)
+        if gn_kind == "pelicula":
+            return None
+        if force_playwright:
+            clear_gnula_cache()
+        target_gn_url = gn_parent if (gn_kind == "episode" and gn_parent) else url
+        try:
+            gn_post = await asyncio.wait_for(
+                fetch_gnula_post(target_gn_url, force_refresh=force_playwright),
+                timeout=_EXTRACT_CATALOG_TIMEOUT_SEC,
+            )
+            if (gn_post is None or not gn_post.episodes) and target_gn_url != url:
+                gn_post = await asyncio.wait_for(
+                    fetch_gnula_post(url, force_refresh=force_playwright),
+                    timeout=_EXTRACT_CATALOG_TIMEOUT_SEC,
+                )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "extract_series_catalog agotó %.1fs en Gnula (%s).",
+                _EXTRACT_CATALOG_TIMEOUT_SEC,
+                url[:60],
+            )
+            return None
+        if not gn_post or not gn_post.episodes:
+            return None
+        return build_gnula_series_catalog(gn_post)
 
     state: dict[str, Any] = {
         "disp_title": "",
