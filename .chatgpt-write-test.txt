@@ -1,1 +1,0 @@
-Prueba temporal de acceso de escritura. Este archivo se puede eliminar.
