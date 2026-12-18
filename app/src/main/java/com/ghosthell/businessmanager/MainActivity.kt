@@ -161,7 +161,9 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
 }
 
 @Composable private fun SalesScreen(products:List<Product>,sales:List<Sale>,qrUri:String?,modifier:Modifier=Modifier,onSave:(Sale,List<Product>)->Unit){
-    val context= LocalContext.current\n    val qrBitmap=remember(qrUri){runCatching{qrUri?.let{context.contentResolver.openInputStream(Uri.parse(it))?.use{stream->BitmapFactory.decodeStream(stream)?.asImageBitmap()}}}.getOrNull()}\n    var cart by remember{mutableStateOf<Map<String,Int>>(emptyMap())};var payment by remember{mutableStateOf("Efectivo")};var note by remember{mutableStateOf("")};var detail by remember{mutableStateOf<Sale?>(null)};var tab by remember{mutableStateOf("Nueva venta")}
+    val context= LocalContext.current
+    val qrBitmap=remember(qrUri){runCatching{qrUri?.let{context.contentResolver.openInputStream(Uri.parse(it))?.use{stream->BitmapFactory.decodeStream(stream)?.asImageBitmap()}}}.getOrNull()}
+    var cart by remember{mutableStateOf<Map<String,Int>>(emptyMap())};var payment by remember{mutableStateOf("Efectivo")};var note by remember{mutableStateOf("")};var detail by remember{mutableStateOf<Sale?>(null)};var tab by remember{mutableStateOf("Nueva venta")}
     val total=cart.entries.sumOf{(id,q)->(products.find{it.id==id}?.price?:0.0)*q}
     Column(modifier.fillMaxSize().padding(horizontal=18.dp).padding(top=24.dp)){
         PageHeader("Ventas","Carrito, cobros e historial")
@@ -183,7 +185,8 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
             Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(16.dp)){
                 Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
                     Text("Forma de pago",color=Navy,fontWeight=FontWeight.SemiBold)
-                    Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){listOf("Efectivo","Transferencia","Otro").forEach{FilterChip(selected=payment==it,onClick={payment=it},label={Text(it)})}}\n                    if(payment=="Transferencia"){if(qrBitmap!=null)Image(qrBitmap,null,Modifier.fillMaxWidth().heightIn(max=170.dp),alignment=Alignment.Center);Text("Total a transferir: ${money(total)}. La venta quedará pendiente hasta que llegue el SMS de confirmación.",color=Muted,fontSize=12.sp)}
+                    Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){listOf("Efectivo","Transferencia","Otro").forEach{FilterChip(selected=payment==it,onClick={payment=it},label={Text(it)})}}
+                    if(payment=="Transferencia"){if(qrBitmap!=null)Image(qrBitmap,null,Modifier.fillMaxWidth().heightIn(max=170.dp),alignment=Alignment.Center);Text("Total a transferir: ${money(total)}. La venta quedará pendiente hasta que llegue el SMS de confirmación.",color=Muted,fontSize=12.sp)}
                     OutlinedTextField(note,{note=it},modifier=Modifier.fillMaxWidth(),label={Text("Nota (opcional)")},singleLine=true)
                     Row(verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text("Total",color=Muted);Text(money(total),fontSize=23.sp,fontWeight=FontWeight.Bold,color=Navy)};Button(onClick={
                         val lines=cart.mapNotNull{(id,q)->products.find{it.id==id}?.let{SaleLine(it.id,it.name,q,it.price,it.buyPrice)}}
@@ -230,7 +233,8 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedButton(onClick={qrPicker.launch(arrayOf("image/*"))},modifier=Modifier.weight(1f)){Icon(Icons.Default.QrCode,null);Spacer(Modifier.width(5.dp));Text("Añadir QR")};if(qrUri!=null)TextButton(onClick={onQr(null)}){Text("Quitar")}}
             Text("El QR se guarda solo en este teléfono. Las ventas por transferencia quedan pendientes hasta confirmar el cobro.",color=Muted,fontSize=11.sp)
         }}}
-        item{Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(16.dp)){Column(Modifier.padding(15.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){Text("Confirmación automática por SMS",color=Navy,fontWeight=FontWeight.SemiBold);Text(if(smsAllowed)"Permiso concedido. Los SMS nuevos de PAGOxMOVIL podrán conciliarse localmente." else "Permite recibir y analizar SMS nuevos para buscar pagos coincidentes. Los mensajes no se envían a ningún servidor.",color=Muted,fontSize=12.sp);Button(onClick=onSmsPermission,enabled=!smsAllowed){Text(if(smsAllowed)"Permiso concedido" else "Permitir lectura de SMS")}}}}\n        item{SectionTitle("Gestión")}
+        item{Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(16.dp)){Column(Modifier.padding(15.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){Text("Confirmación automática por SMS",color=Navy,fontWeight=FontWeight.SemiBold);Text(if(smsAllowed)"Permiso concedido. Los SMS nuevos de PAGOxMOVIL podrán conciliarse localmente." else "Permite recibir y analizar SMS nuevos para buscar pagos coincidentes. Los mensajes no se envían a ningún servidor.",color=Muted,fontSize=12.sp);Button(onClick=onSmsPermission,enabled=!smsAllowed){Text(if(smsAllowed)"Permiso concedido" else "Permitir lectura de SMS")}}}}
+        item{SectionTitle("Gestión")}
         item{InfoCard(Icons.Default.People,"Clientes","Módulo pendiente de desarrollo")}
         item{InfoCard(Icons.Default.LocalShipping,"Proveedores","Módulo pendiente de desarrollo")}
         item{InfoCard(Icons.Default.ReceiptLong,"Gastos","Módulo pendiente de desarrollo")}
