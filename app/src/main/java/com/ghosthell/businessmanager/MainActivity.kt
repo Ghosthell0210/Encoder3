@@ -77,7 +77,7 @@ class MainActivity : ComponentActivity() {
                             onAdd={p->products=products+p;saveProducts()},
                             onUpdate={p->products=products.map{if(it.id==p.id)p else it};saveProducts()},
                             onDelete={id->products=products.filterNot{it.id==id};saveProducts()})
-                        "Ventas" -> SalesScreen(products,sales,Modifier.padding(padding),onSave={sale,updated->sales=sales+sale;products=updated;saveSales();saveProducts()})
+                        "Ventas" -> SalesScreen(products,sales,qrUri,Modifier.padding(padding),onSave={sale,updated->sales=sales+sale;products=updated;saveSales();saveProducts()})
                         else -> MoreScreen(products,sales,qrUri,paymentName,Modifier.padding(padding),
                             onRestore={p,s->products=p;sales=s;saveProducts();saveSales()},
                             onQr={uri->qrUri=uri;prefs.edit().putString("payment_qr",uri).apply()},
@@ -90,11 +90,11 @@ class MainActivity : ComponentActivity() {
 }
 
 private fun productsJson(products:List<Product>)=JSONArray().apply{products.forEach{put(JSONObject().put("id",it.id).put("name",it.name).put("price",it.price).put("buyPrice",it.buyPrice).put("stock",it.stock).put("category",it.category))}}
-private fun salesJson(sales:List<Sale>)=JSONArray().apply{sales.forEach{s->put(JSONObject().put("id",s.id).put("date",s.date).put("total",s.total).put("profit",s.profit).put("payment",s.payment).put("note",s.note).put("status",s.status).put("lines",JSONArray().apply{s.lines.forEach{l->put(JSONObject().put("productId",l.productId).put("name",l.name).put("quantity",l.quantity).put("unitPrice",l.unitPrice).put("unitCost",l.unitCost))}}))}}
+fun salesJson(sales:List<Sale>)=JSONArray().apply{sales.forEach{s->put(JSONObject().put("id",s.id).put("date",s.date).put("total",s.total).put("profit",s.profit).put("payment",s.payment).put("note",s.note).put("status",s.status).put("lines",JSONArray().apply{s.lines.forEach{l->put(JSONObject().put("productId",l.productId).put("name",l.name).put("quantity",l.quantity).put("unitPrice",l.unitPrice).put("unitCost",l.unitCost))}}))}}
 private fun loadProducts(raw:String):List<Product> = runCatching {
     val a=JSONArray(raw);(0 until a.length()).map{i->val o=a.getJSONObject(i);Product(o.optString("id",UUID.randomUUID().toString()),o.getString("name"),o.getDouble("price"),o.optDouble("buyPrice",0.0),o.optInt("stock",0),o.optString("category",""))}
 }.getOrDefault(emptyList())
-private fun loadSales(raw:String):List<Sale> = runCatching {
+fun loadSales(raw:String):List<Sale> = runCatching {
     val a=JSONArray(raw);(0 until a.length()).map{i->val o=a.getJSONObject(i)
         val lines=if(o.has("lines")){val la=o.getJSONArray("lines");(0 until la.length()).map{j->val l=la.getJSONObject(j);SaleLine(l.optString("productId",""),l.getString("name"),l.getInt("quantity"),l.getDouble("unitPrice"),l.optDouble("unitCost",0.0))}}
         else listOf(SaleLine("",o.optString("description","Venta anterior"),1,o.optDouble("amount",0.0),0.0))
@@ -160,8 +160,8 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
     }},confirmButton={TextButton(onClick={onSave(Product(existing?.id?:UUID.randomUUID().toString(),name.trim(),p!!,b,s!!,category.trim()))},enabled=name.isNotBlank()&&p!=null&&p>=0&&b>=0&&s!=null&&s>=0){Text("Guardar")}},dismissButton={Row{if(existing!=null)TextButton(onClick={onDelete(existing)}){Text("Eliminar")};TextButton(onClick=onDismiss){Text("Cancelar")}}})
 }
 
-@Composable private fun SalesScreen(products:List<Product>,sales:List<Sale>,modifier:Modifier=Modifier,onSave:(Sale,List<Product>)->Unit){
-    var cart by remember{mutableStateOf<Map<String,Int>>(emptyMap())};var payment by remember{mutableStateOf("Efectivo")};var note by remember{mutableStateOf("")};var detail by remember{mutableStateOf<Sale?>(null)};var tab by remember{mutableStateOf("Nueva venta")}
+@Composable private fun SalesScreen(products:List<Product>,sales:List<Sale>,qrUri:String?,modifier:Modifier=Modifier,onSave:(Sale,List<Product>)->Unit){
+    val context= LocalContext.current\n    val qrBitmap=remember(qrUri){runCatching{qrUri?.let{context.contentResolver.openInputStream(Uri.parse(it))?.use{stream->BitmapFactory.decodeStream(stream)?.asImageBitmap()}}}.getOrNull()}\n    var cart by remember{mutableStateOf<Map<String,Int>>(emptyMap())};var payment by remember{mutableStateOf("Efectivo")};var note by remember{mutableStateOf("")};var detail by remember{mutableStateOf<Sale?>(null)};var tab by remember{mutableStateOf("Nueva venta")}
     val total=cart.entries.sumOf{(id,q)->(products.find{it.id==id}?.price?:0.0)*q}
     Column(modifier.fillMaxSize().padding(horizontal=18.dp).padding(top=24.dp)){
         PageHeader("Ventas","Carrito, cobros e historial")
@@ -183,7 +183,7 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
             Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(16.dp)){
                 Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
                     Text("Forma de pago",color=Navy,fontWeight=FontWeight.SemiBold)
-                    Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){listOf("Efectivo","Transferencia","Otro").forEach{FilterChip(selected=payment==it,onClick={payment=it},label={Text(it)})}}
+                    Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){listOf("Efectivo","Transferencia","Otro").forEach{FilterChip(selected=payment==it,onClick={payment=it},label={Text(it)})}}\n                    if(payment=="Transferencia"){if(qrBitmap!=null)Image(qrBitmap,null,Modifier.fillMaxWidth().heightIn(max=170.dp),alignment=Alignment.Center);Text("Total a transferir: ${money(total)}. La venta quedará pendiente hasta que llegue el SMS de confirmación.",color=Muted,fontSize=12.sp)}
                     OutlinedTextField(note,{note=it},modifier=Modifier.fillMaxWidth(),label={Text("Nota (opcional)")},singleLine=true)
                     Row(verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text("Total",color=Muted);Text(money(total),fontSize=23.sp,fontWeight=FontWeight.Bold,color=Navy)};Button(onClick={
                         val lines=cart.mapNotNull{(id,q)->products.find{it.id==id}?.let{SaleLine(it.id,it.name,q,it.price,it.buyPrice)}}
