@@ -3,6 +3,12 @@ package com.ghosthell.businessmanager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import android.net.Uri
+import java.text.SimpleDateFormat
+import java.util.Date
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -62,7 +68,7 @@ class MainActivity : ComponentActivity() {
                         "Inicio" -> HomeScreen(products, sales, Modifier.padding(padding), onProducts = { page = "Productos" }, onSales = { page = "Ventas" })
                         "Productos" -> ProductsScreen(products, Modifier.padding(padding), onAdd = { p -> products = products + p; saveProducts() })
                         "Ventas" -> SalesScreen(sales, Modifier.padding(padding), onAdd = { s -> sales = sales + s; saveSales() })
-                        else -> MoreScreen(Modifier.padding(padding))
+                        else -> MoreScreen(products, sales, Modifier.padding(padding), onRestore = { restoredProducts, restoredSales -> products = restoredProducts; sales = restoredSales; saveProducts(); saveSales() })
                     }
                 }
             }
@@ -235,18 +241,133 @@ fun EmptyState(title: String, message: String) {
 }
 
 @Composable
-fun MoreScreen(modifier: Modifier = Modifier) {
-    Column(modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Más herramientas", fontSize = 27.sp, fontWeight = FontWeight.Bold, color = Navy)
-        Text("Módulos previstos para las próximas versiones", color = Color.Gray)
-        listOf("Clientes y deudas", "Proveedores", "Gastos y finanzas", "Servicios y encargos", "Estadísticas", "Copias de seguridad").forEach { label ->
+fun MoreScreen(
+    products: List<Product>,
+    sales: List<Sale>,
+    modifier: Modifier = Modifier,
+    onRestore: (List<Product>, List<Sale>) -> Unit
+) {
+    val context = LocalContext.current
+    var message by remember { mutableStateOf<String?>(null) }
+    val createBackup = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                val root = JSONObject()
+                    .put("format", "business_manager_backup")
+                    .put("version", 1)
+                    .put("products", JSONArray().apply {
+                        products.forEach { p -> put(JSONObject().put("name", p.name).put("price", p.price).put("stock", p.stock)) }
+                    })
+                    .put("sales", JSONArray().apply {
+                        sales.forEach { sale -> put(JSONObject().put("description", sale.description).put("amount", sale.amount)) }
+                    })
+                context.contentResolver.openOutputStream(uri)?.use { it.write(root.toString(2).toByteArray(Charsets.UTF_8)) }
+                    ?: error("No se pudo abrir el archivo")
+            }.onSuccess { message = "Copia de seguridad creada correctamente." }
+             .onFailure { message = "No se pudo crear la copia: ${it.message ?: "error"}" }
+        }
+    }
+    val restoreBackup = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    ?: error("No se pudo leer el archivo")
+                val root = JSONObject(raw)
+                require(root.optString("format") == "business_manager_backup") { "El archivo no es una copia de Business Manager" }
+                val pArray = root.getJSONArray("products")
+                val sArray = root.getJSONArray("sales")
+                val restoredProducts = (0 until pArray.length()).map { i ->
+                    val o = pArray.getJSONObject(i)
+                    Product(o.getString("name"), o.getDouble("price"), o.getInt("stock"))
+                }
+                val restoredSales = (0 until sArray.length()).map { i ->
+                    val o = sArray.getJSONObject(i)
+                    Sale(o.getString("description"), o.getDouble("amount"))
+                }
+                Pair(restoredProducts, restoredSales)
+            }.onSuccess { data ->
+                onRestore(data.first, data.second)
+                message = "Copia restaurada. Se reemplazaron los productos y el historial actuales."
+            }.onFailure { message = "No se pudo restaurar la copia: ${it.message ?: "archivo inválido"}" }
+        }
+    }
+
+    LazyColumn(modifier.fillMaxSize().padding(horizontal = 20.dp), contentPadding = PaddingValues(top = 26.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        item {
+            Text("Más", fontSize = 27.sp, fontWeight = FontWeight.Bold, color = Navy)
+            Text("Herramientas para administrar tu negocio", color = Color.Gray)
+        }
+        item { SectionTitle("Gestión del negocio") }
+        item { MoreItem(Icons.Default.People, "Clientes", "Contactos y datos de clientes", "En preparación") }
+        item { MoreItem(Icons.Default.LocalShipping, "Proveedores", "Personas y negocios que te suministran", "En preparación") }
+        item { MoreItem(Icons.Default.ReceiptLong, "Gastos", "Registra y consulta el dinero que sale", "En preparación") }
+        item { MoreItem(Icons.Default.Handyman, "Servicios y encargos", "Control de trabajos pendientes", "En preparación") }
+        item { SectionTitle("Control y cobros") }
+        item { MoreItem(Icons.Default.QueryStats, "Estadísticas", "Resumen de ventas y ganancias", "En preparación") }
+        item { MoreItem(Icons.Default.QrCode, "Transferencias y QR", "Configura tus datos y métodos de cobro", "En preparación") }
+        item { SectionTitle("Tus datos") }
+        item {
             Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
-                Row(Modifier.fillMaxWidth().padding(17.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Layers, null, tint = Blue); Spacer(Modifier.width(14.dp))
-                    Text(label, color = Navy, fontWeight = FontWeight.Medium); Spacer(Modifier.weight(1f))
-                    Text("Próximamente", color = Color.Gray, fontSize = 11.sp)
+                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Backup, tint = Blue, contentDescription = null)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Copias de seguridad", color = Navy, fontWeight = FontWeight.SemiBold)
+                            Text("Guarda productos e historial en un archivo", color = Color.Gray, fontSize = 12.sp)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                            createBackup.launch("BusinessManager_$stamp.json")
+                        }, modifier = Modifier.weight(1f)) { Icon(Icons.Default.FileDownload, null); Spacer(Modifier.width(6.dp)); Text("Crear copia") }
+                        Button(onClick = { restoreBackup.launch(arrayOf("application/json", "text/*")) }, modifier = Modifier.weight(1f)) { Icon(Icons.Default.Restore, null); Spacer(Modifier.width(6.dp)); Text("Restaurar") }
+                    }
+                    Text("La restauración reemplaza los productos y el historial actuales. Los SMS y otros datos privados no se incluyen.", color = Color.Gray, fontSize = 11.sp)
                 }
             }
+        }
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
+                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Lock, null, tint = Green)
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text("Privacidad local", color = Navy, fontWeight = FontWeight.SemiBold)
+                        Text("Los datos permanecen en este teléfono. La copia solo se crea cuando tú lo solicitas.", color = Color.Gray, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+    message?.let { msg ->
+        AlertDialog(onDismissRequest = { message = null }, title = { Text("Copias de seguridad") }, text = { Text(msg) }, confirmButton = { TextButton(onClick = { message = null }) { Text("Aceptar") } })
+    }
+}
+
+@Composable
+private fun MoreItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    status: String
+) {
+    Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
+        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(42.dp).background(Color(0xFFEAF0FF), RoundedCornerShape(13.dp)), contentAlignment = Alignment.Center) {
+                Icon(icon, null, tint = Blue)
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(title, color = Navy, fontWeight = FontWeight.SemiBold)
+                Text(subtitle, color = Color.Gray, fontSize = 11.sp)
+            }
+            Text(status, color = Color.Gray, fontSize = 10.sp)
         }
     }
 }
