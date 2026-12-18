@@ -154,7 +154,7 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
         OutlinedTextField(buy,{buy=it},label={Text("Precio de compra (opcional)")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal),singleLine=true)
         OutlinedTextField(stock,{stock=it},label={Text("Stock")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number),singleLine=true)
         OutlinedTextField(category,{category=it},label={Text("Categoría (opcional)")},singleLine=true)
-    }},confirmButton={TextButton(onClick={onSave(Product(existing?.id?:UUID.randomUUID().toString(),name.trim(),p!!,b,s!!,category.trim()))},enabled=name.isNotBlank()&&p!=null&&p>=0&&b>=0&&s!=null&&s>=0){Text("Guardar")}},dismissButton={Row{if(existing!=null)TextButton(onClick={onDelete(existing)){Text("Eliminar")};TextButton(onClick=onDismiss){Text("Cancelar")}}})
+    }},confirmButton={TextButton(onClick={onSave(Product(existing?.id?:UUID.randomUUID().toString(),name.trim(),p!!,b,s!!,category.trim()))},enabled=name.isNotBlank()&&p!=null&&p>=0&&b>=0&&s!=null&&s>=0){Text("Guardar")}},dismissButton={Row{if(existing!=null)TextButton(onClick={onDelete(existing)}){Text("Eliminar")};TextButton(onClick=onDismiss){Text("Cancelar")}}})
 }
 
 @Composable private fun SalesScreen(products:List<Product>,sales:List<Sale>,modifier:Modifier=Modifier,onSave:(Sale,List<Product>)->Unit){
