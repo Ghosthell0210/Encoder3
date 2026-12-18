@@ -1,20 +1,20 @@
 package com.ghosthell.businessmanager
 
 import android.os.Bundle
+import android.net.Uri
+import android.graphics.BitmapFactory
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.ui.platform.LocalContext
-import android.net.Uri
-import java.text.SimpleDateFormat
-import java.util.Date
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -22,53 +22,63 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.NumberFormat
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 private val Navy = Color(0xFF14243A)
 private val Blue = Color(0xFF356AE6)
-private val Canvas = Color(0xFFF4F6FA)
+private val Canvas = Color(0xFFF3F6FB)
 private val Green = Color(0xFF16845B)
+private val Muted = Color(0xFF718096)
 
-data class Product(val name: String, val price: Double, val stock: Int)
-data class Sale(val description: String, val amount: Double)
+data class Product(val id:String, val name:String, val price:Double, val buyPrice:Double, val stock:Int, val category:String)
+data class SaleLine(val productId:String, val name:String, val quantity:Int, val unitPrice:Double, val unitCost:Double)
+data class Sale(val id:String, val date:Long, val lines:List<SaleLine>, val total:Double, val profit:Double, val payment:String, val note:String)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("business_manager", MODE_PRIVATE)
         setContent {
-            var products by remember { mutableStateOf(loadProducts(prefs.getString("products", "[]") ?: "[]")) }
-            var sales by remember { mutableStateOf(loadSales(prefs.getString("sales", "[]") ?: "[]")) }
+            var products by remember { mutableStateOf(loadProducts(prefs.getString("products","[]") ?: "[]")) }
+            var sales by remember { mutableStateOf(loadSales(prefs.getString("sales","[]") ?: "[]")) }
             var page by remember { mutableStateOf("Inicio") }
-            fun saveProducts() { prefs.edit().putString("products", JSONArray().apply { products.forEach { put(JSONObject().put("name", it.name).put("price", it.price).put("stock", it.stock)) } }.toString()).apply() }
-            fun saveSales() { prefs.edit().putString("sales", JSONArray().apply { sales.forEach { put(JSONObject().put("description", it.description).put("amount", it.amount)) } }.toString()).apply() }
-            MaterialTheme(colorScheme = lightColorScheme(primary = Blue, background = Canvas, surface = Color.White)) {
-                Scaffold(
-                    containerColor = Canvas,
-                    bottomBar = {
-                        NavigationBar(containerColor = Color.White) {
-                            listOf("Inicio", "Productos", "Ventas", "Más").forEach { item ->
-                                NavigationBarItem(
-                                    selected = page == item,
-                                    onClick = { page = item },
-                                    icon = { Icon(when(item) { "Inicio" -> Icons.Default.Home; "Productos" -> Icons.Default.Inventory2; "Ventas" -> Icons.Default.PointOfSale; else -> Icons.Default.Menu }, null) },
-                                    label = { Text(item) }
-                                )
-                            }
+            var qrUri by remember { mutableStateOf(prefs.getString("payment_qr", null)) }
+            var paymentName by remember { mutableStateOf(prefs.getString("payment_name", "") ?: "") }
+            fun saveProducts() { prefs.edit().putString("products", productsJson(products).toString()).apply() }
+            fun saveSales() { prefs.edit().putString("sales", salesJson(sales).toString()).apply() }
+            MaterialTheme(colorScheme = lightColorScheme(primary=Blue, secondary=Navy, background=Canvas, surface=Color.White)) {
+                Scaffold(containerColor=Canvas, bottomBar={
+                    NavigationBar(containerColor=Color.White) {
+                        listOf("Inicio","Productos","Ventas","Más").forEach { item ->
+                            NavigationBarItem(selected=page==item, onClick={page=item},
+                                icon={ Icon(when(item){"Inicio"->Icons.Default.Home;"Productos"->Icons.Default.Inventory2;"Ventas"->Icons.Default.PointOfSale;else->Icons.Default.Menu},null) },
+                                label={Text(item)})
                         }
                     }
-                ) { padding ->
+                }) { padding ->
                     when(page) {
-                        "Inicio" -> HomeScreen(products, sales, Modifier.padding(padding), onProducts = { page = "Productos" }, onSales = { page = "Ventas" })
-                        "Productos" -> ProductsScreen(products, Modifier.padding(padding), onAdd = { p -> products = products + p; saveProducts() })
-                        "Ventas" -> SalesScreen(sales, Modifier.padding(padding), onAdd = { s -> sales = sales + s; saveSales() })
-                        else -> MoreScreen(products, sales, Modifier.padding(padding), onRestore = { restoredProducts, restoredSales -> products = restoredProducts; sales = restoredSales; saveProducts(); saveSales() })
+                        "Inicio" -> HomeScreen(products,sales,Modifier.padding(padding),{page="Productos"},{page="Ventas"})
+                        "Productos" -> ProductsScreen(products,Modifier.padding(padding),
+                            onAdd={p->products=products+p;saveProducts()},
+                            onUpdate={p->products=products.map{if(it.id==p.id)p else it};saveProducts()},
+                            onDelete={id->products=products.filterNot{it.id==id};saveProducts()})
+                        "Ventas" -> SalesScreen(products,sales,Modifier.padding(padding),onSave={sale,updated->sales=sales+sale;products=updated;saveSales();saveProducts()})
+                        else -> MoreScreen(products,sales,qrUri,paymentName,Modifier.padding(padding),
+                            onRestore={p,s->products=p;sales=s;saveProducts();saveSales()},
+                            onQr={uri->qrUri=uri;prefs.edit().putString("payment_qr",uri).apply()},
+                            onPaymentName={name->paymentName=name;prefs.edit().putString("payment_name",name).apply()})
                     }
                 }
             }
@@ -76,298 +86,162 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun loadProducts(raw: String): List<Product> = runCatching {
-    val a = JSONArray(raw); (0 until a.length()).map { val o = a.getJSONObject(it); Product(o.getString("name"), o.getDouble("price"), o.getInt("stock")) }
+private fun productsJson(products:List<Product>)=JSONArray().apply{products.forEach{put(JSONObject().put("id",it.id).put("name",it.name).put("price",it.price).put("buyPrice",it.buyPrice).put("stock",it.stock).put("category",it.category))}}
+private fun salesJson(sales:List<Sale>)=JSONArray().apply{sales.forEach{s->put(JSONObject().put("id",s.id).put("date",s.date).put("total",s.total).put("profit",s.profit).put("payment",s.payment).put("note",s.note).put("lines",JSONArray().apply{s.lines.forEach{l->put(JSONObject().put("productId",l.productId).put("name",l.name).put("quantity",l.quantity).put("unitPrice",l.unitPrice).put("unitCost",l.unitCost))}}))}}
+private fun loadProducts(raw:String):List<Product> = runCatching {
+    val a=JSONArray(raw);(0 until a.length()).map{i->val o=a.getJSONObject(i);Product(o.optString("id",UUID.randomUUID().toString()),o.getString("name"),o.getDouble("price"),o.optDouble("buyPrice",0.0),o.optInt("stock",0),o.optString("category",""))}
 }.getOrDefault(emptyList())
-
-private fun loadSales(raw: String): List<Sale> = runCatching {
-    val a = JSONArray(raw); (0 until a.length()).map { val o = a.getJSONObject(it); Sale(o.getString("description"), o.getDouble("amount")) }
+private fun loadSales(raw:String):List<Sale> = runCatching {
+    val a=JSONArray(raw);(0 until a.length()).map{i->val o=a.getJSONObject(i)
+        val lines=if(o.has("lines")){val la=o.getJSONArray("lines");(0 until la.length()).map{j->val l=la.getJSONObject(j);SaleLine(l.optString("productId",""),l.getString("name"),l.getInt("quantity"),l.getDouble("unitPrice"),l.optDouble("unitCost",0.0))}}
+        else listOf(SaleLine("",o.optString("description","Venta anterior"),1,o.optDouble("amount",0.0),0.0))
+        Sale(o.optString("id",UUID.randomUUID().toString()),o.optLong("date",System.currentTimeMillis()),lines,o.optDouble("total",o.optDouble("amount",0.0)),o.optDouble("profit",0.0),o.optString("payment","Anterior"),o.optString("note",""))
+    }
 }.getOrDefault(emptyList())
+private fun money(v:Double):String=NumberFormat.getCurrencyInstance(Locale("es","CU")).format(v)
+private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.getDefault()).format(Date(ms))
 
-private fun money(value: Double): String = NumberFormat.getCurrencyInstance(Locale.getDefault()).format(value)
+@Composable private fun PageHeader(title:String,subtitle:String){Text(title,fontSize=27.sp,fontWeight=FontWeight.Bold,color=Navy);Text(subtitle,color=Muted,fontSize=13.sp)}
+@Composable private fun SectionTitle(title:String){Text(title,color=Navy,fontSize=17.sp,fontWeight=FontWeight.Bold)}
+@Composable private fun StatCard(title:String,value:String,icon:androidx.compose.ui.graphics.vector.ImageVector,modifier:Modifier=Modifier){
+    Card(modifier,colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(18.dp)){Column(Modifier.padding(16.dp)){Icon(icon,null,tint=Blue);Spacer(Modifier.height(8.dp));Text(value,fontSize=22.sp,fontWeight=FontWeight.Bold,color=Navy);Text(title,color=Muted,fontSize=12.sp)}}
+}
+@Composable private fun HomeScreen(products:List<Product>,sales:List<Sale>,modifier:Modifier=Modifier,onProducts:()->Unit,onSales:()->Unit){
+    val revenue=sales.sumOf{it.total};val profit=sales.sumOf{it.profit}
+    LazyColumn(modifier.fillMaxSize().padding(horizontal=18.dp),contentPadding=PaddingValues(top=26.dp,bottom=24.dp),verticalArrangement=Arrangement.spacedBy(15.dp)){
+        item{Text("BUSINESS MANAGER",color=Blue,fontSize=12.sp,fontWeight=FontWeight.Bold,letterSpacing=1.4.sp);Text("Tu negocio, bajo control.",fontSize=26.sp,fontWeight=FontWeight.Bold,color=Navy);Text("Resumen de tu actividad",color=Muted)}
+        item{Card(colors=CardDefaults.cardColors(containerColor=Navy),shape=RoundedCornerShape(22.dp)){Column(Modifier.fillMaxWidth().padding(20.dp)){Text("VENTAS ACUMULADAS",color=Color(0xFFCAD7EC),fontSize=12.sp,fontWeight=FontWeight.Bold);Text(money(revenue),color=Color.White,fontSize=29.sp,fontWeight=FontWeight.Bold);Spacer(Modifier.height(8.dp));Text("${sales.size} ventas registradas",color=Color(0xFFD5DEED),fontSize=12.sp)}}}
+        item{Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){StatCard("Productos",products.size.toString(),Icons.Default.Inventory2,Modifier.weight(1f));StatCard("Ganancia estimada",money(profit),Icons.Default.TrendingUp,Modifier.weight(1f))}}
+        item{Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){StatCard("Unidades en stock",products.sumOf{it.stock}.toString(),Icons.Default.Warehouse,Modifier.weight(1f));StatCard("Ventas",sales.size.toString(),Icons.Default.ReceiptLong,Modifier.weight(1f))}}
+        item{SectionTitle("Accesos rápidos")}
+        item{ActionCard("Inventario","Gestiona productos, precios y existencias",Icons.Default.Inventory2,onProducts)}
+        item{ActionCard("Registrar venta","Añade productos al carrito y cobra",Icons.Default.AddShoppingCart,onSales)}
+        item{Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(16.dp)){Row(Modifier.padding(15.dp),verticalAlignment=Alignment.CenterVertically){Icon(Icons.Default.Lock,null,tint=Green);Spacer(Modifier.width(10.dp));Column{Text("Tus datos son locales",fontWeight=FontWeight.SemiBold,color=Navy);Text("Se guardan en este dispositivo, sin cuenta ni servidor.",fontSize=12.sp,color=Muted)}}}}
+    }
+}
+@Composable private fun ActionCard(title:String,sub:String,icon:androidx.compose.ui.graphics.vector.ImageVector,onClick:()->Unit){
+    Card(Modifier.fillMaxWidth().clickable{onClick()},colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(16.dp)){Row(Modifier.padding(16.dp),verticalAlignment=Alignment.CenterVertically){Box(Modifier.size(44.dp).background(Color(0xFFEAF0FF),RoundedCornerShape(13.dp)),contentAlignment=Alignment.Center){Icon(icon,null,tint=Blue)};Spacer(Modifier.width(12.dp));Column(Modifier.weight(1f)){Text(title,color=Navy,fontWeight=FontWeight.SemiBold);Text(sub,color=Muted,fontSize=12.sp)};Icon(Icons.Default.ChevronRight,null,tint=Muted)}}
+}
 
-@Composable
-fun HomeScreen(products: List<Product>, sales: List<Sale>, modifier: Modifier = Modifier, onProducts: () -> Unit, onSales: () -> Unit) {
-    val total = sales.sumOf { it.amount }
-    LazyColumn(modifier.fillMaxSize().padding(horizontal = 20.dp), contentPadding = PaddingValues(top = 28.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        item {
-            Text("BUSINESS MANAGER", color = Blue, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
-            Text("Tu negocio, bajo control.", color = Navy, fontSize = 27.sp, fontWeight = FontWeight.Bold)
-            Text("Resumen general", color = Color.Gray, fontSize = 14.sp)
-        }
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = Navy), shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(22.dp)) {
-                    Text("VENTAS REGISTRADAS", color = Color(0xFFB9C8E0), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    Text(money(total), color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.height(12.dp))
-                    Text("${sales.size} operaciones guardadas en este dispositivo", color = Color(0xFFD5DEED), fontSize = 13.sp)
-                }
-            }
-        }
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                StatCard("Productos", products.size.toString(), Icons.Default.Inventory2, Modifier.weight(1f))
-                StatCard("Ventas", sales.size.toString(), Icons.Default.PointOfSale, Modifier.weight(1f))
-            }
-        }
-        item { SectionTitle("Accesos rápidos") }
-        item {
-            QuickCard("Inventario", "Controla productos, precios y existencias", Icons.Default.Inventory2, onProducts)
-        }
-        item {
-            QuickCard("Registrar venta", "Añade una operación al historial", Icons.Default.AddShoppingCart, onSales)
-        }
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(18.dp)) {
-                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.WifiOff, null, tint = Green)
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text("Modo local", fontWeight = FontWeight.SemiBold, color = Navy)
-                        Text("Tus datos se guardan en este teléfono. No necesitas una cuenta.", color = Color.Gray, fontSize = 12.sp)
+@Composable private fun ProductsScreen(products:List<Product>,modifier:Modifier=Modifier,onAdd:(Product)->Unit,onUpdate:(Product)->Unit,onDelete:(String)->Unit){
+    var editing by remember{mutableStateOf<Product?>(null)};var adding by remember{mutableStateOf(false)};var search by remember{mutableStateOf("")}
+    Column(modifier.fillMaxSize().padding(horizontal=18.dp).padding(top=24.dp)){
+        PageHeader("Productos","Inventario y control de precios")
+        Spacer(Modifier.height(14.dp))
+        OutlinedTextField(search,{search=it},modifier=Modifier.fillMaxWidth(),singleLine=true,placeholder={Text("Buscar producto")},leadingIcon={Icon(Icons.Default.Search,null)},shape=RoundedCornerShape(14.dp))
+        Spacer(Modifier.height(10.dp))
+        Row(verticalAlignment=Alignment.CenterVertically){Text("${products.size} productos",color=Muted,modifier=Modifier.weight(1f));Button(onClick={adding=true}){Icon(Icons.Default.Add,null);Spacer(Modifier.width(5.dp));Text("Añadir")}}
+        if(products.isEmpty()) EmptyState("Inventario vacío","Añade productos para comenzar.")
+        else LazyColumn(verticalArrangement=Arrangement.spacedBy(9.dp),contentPadding=PaddingValues(bottom=20.dp)){
+            items(products.filter{it.name.contains(search,true)||it.category.contains(search,true)},key={it.id}){p->
+                Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(15.dp)){
+                    Column(Modifier.fillMaxWidth().clickable{editing=p}.padding(15.dp)){
+                        Row(verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text(p.name,color=Navy,fontWeight=FontWeight.SemiBold);if(p.category.isNotBlank())Text(p.category,color=Muted,fontSize=11.sp)};Text(money(p.price),color=Blue,fontWeight=FontWeight.Bold)}
+                        Spacer(Modifier.height(7.dp));Row(verticalAlignment=Alignment.CenterVertically){Text("Compra: ${money(p.buyPrice)}",color=Muted,fontSize=12.sp);Spacer(Modifier.weight(1f));Text("Stock: ${p.stock}",color=if(p.stock<=3)Color(0xFFB45309) else Muted,fontSize=12.sp)}
                     }
                 }
             }
         }
     }
+    if(adding||editing!=null){ProductEditor(editing, onDismiss={adding=false;editing=null},onSave={p->if(editing==null)onAdd(p)else onUpdate(p);adding=false;editing=null},onDelete={p->onDelete(p.id);editing=null})}
+}
+@Composable private fun ProductEditor(existing:Product?,onDismiss:()->Unit,onSave:(Product)->Unit,onDelete:(Product)->Unit){
+    var name by remember(existing){mutableStateOf(existing?.name?: "")};var price by remember(existing){mutableStateOf(existing?.price?.toString()?: "")};var buy by remember(existing){mutableStateOf(existing?.buyPrice?.toString()?.takeUnless{it=="0.0"}?: "")};var stock by remember(existing){mutableStateOf(existing?.stock?.toString()?: "0")};var category by remember(existing){mutableStateOf(existing?.category?: "")}
+    val p=price.replace(",",".").toDoubleOrNull();val b=buy.replace(",",".").toDoubleOrNull()?:0.0;val s=stock.toIntOrNull()
+    AlertDialog(onDismissRequest=onDismiss,title={Text(if(existing==null)"Nuevo producto" else "Editar producto")},text={Column(verticalArrangement=Arrangement.spacedBy(7.dp)){
+        OutlinedTextField(name,{name=it},label={Text("Nombre *")},singleLine=true)
+        OutlinedTextField(price,{price=it},label={Text("Precio de venta *")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal),singleLine=true)
+        OutlinedTextField(buy,{buy=it},label={Text("Precio de compra (opcional)")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Decimal),singleLine=true)
+        OutlinedTextField(stock,{stock=it},label={Text("Stock")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number),singleLine=true)
+        OutlinedTextField(category,{category=it},label={Text("Categoría (opcional)")},singleLine=true)
+    }},confirmButton={TextButton(onClick={onSave(Product(existing?.id?:UUID.randomUUID().toString(),name.trim(),p!!,b,s!!,category.trim()))},enabled=name.isNotBlank()&&p!=null&&p>=0&&b>=0&&s!=null&&s>=0){Text("Guardar")}},dismissButton={Row{if(existing!=null)TextButton(onClick={onDelete(existing)){Text("Eliminar")};TextButton(onClick=onDismiss){Text("Cancelar")}}})
 }
 
-@Composable
-fun StatCard(title: String, value: String, icon: androidx.compose.ui.graphics.vector.ImageVector, modifier: Modifier = Modifier) {
-    Card(modifier, colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(18.dp)) {
-        Column(Modifier.padding(16.dp)) {
-            Icon(icon, null, tint = Blue)
-            Spacer(Modifier.height(10.dp))
-            Text(value, fontSize = 25.sp, fontWeight = FontWeight.Bold, color = Navy)
-            Text(title, color = Color.Gray, fontSize = 13.sp)
-        }
-    }
-}
-
-@Composable
-fun SectionTitle(title: String) { Text(title, color = Navy, fontSize = 18.sp, fontWeight = FontWeight.Bold) }
-
-@Composable
-fun QuickCard(title: String, subtitle: String, icon: androidx.compose.ui.graphics.vector.ImageVector, action: () -> Unit) {
-    Card(Modifier.fillMaxWidth().clickable { action() }, colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(18.dp)) {
-        Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(46.dp).background(Color(0xFFEAF0FF), RoundedCornerShape(14.dp)), contentAlignment = Alignment.Center) { Icon(icon, null, tint = Blue) }
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f)) { Text(title, color = Navy, fontWeight = FontWeight.SemiBold); Text(subtitle, color = Color.Gray, fontSize = 12.sp) }
-            Icon(Icons.Default.ChevronRight, null, tint = Color.Gray)
-        }
-    }
-}
-
-@Composable
-fun ProductsScreen(products: List<Product>, modifier: Modifier = Modifier, onAdd: (Product) -> Unit) {
-    var show by remember { mutableStateOf(false) }
-    Column(modifier.fillMaxSize().padding(20.dp)) {
-        Text("Inventario", fontSize = 27.sp, fontWeight = FontWeight.Bold, color = Navy)
-        Text("${products.size} productos registrados", color = Color.Gray)
-        Spacer(Modifier.height(16.dp))
-        Button(onClick = { show = true }, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Add, null); Spacer(Modifier.width(8.dp)); Text("Añadir producto") }
+@Composable private fun SalesScreen(products:List<Product>,sales:List<Sale>,modifier:Modifier=Modifier,onSave:(Sale,List<Product>)->Unit){
+    var cart by remember{mutableStateOf<Map<String,Int>>(emptyMap())};var payment by remember{mutableStateOf("Efectivo")};var note by remember{mutableStateOf("")};var detail by remember{mutableStateOf<Sale?>(null)};var tab by remember{mutableStateOf("Nueva venta")}
+    val total=cart.entries.sumOf{(id,q)->(products.find{it.id==id}?.price?:0.0)*q}
+    Column(modifier.fillMaxSize().padding(horizontal=18.dp).padding(top=24.dp)){
+        PageHeader("Ventas","Carrito, cobros e historial")
         Spacer(Modifier.height(12.dp))
-        if (products.isEmpty()) EmptyState("Todavía no tienes productos", "Añade tu primer producto para comenzar.")
-        else LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(products) { p ->
-                Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
-                    Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) { Text(p.name, fontWeight = FontWeight.SemiBold, color = Navy); Text("Existencias: ${p.stock}", color = Color.Gray, fontSize = 13.sp) }
-                        Text(money(p.price), color = Blue, fontWeight = FontWeight.Bold)
-                    }
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){listOf("Nueva venta","Historial").forEach{t->FilterChip(selected=tab==t,onClick={tab=t},label={Text(t)})}}
+        if(tab=="Nueva venta"){
+            Row(verticalAlignment=Alignment.CenterVertically){SectionTitle("Añadir al carrito");Spacer(Modifier.weight(1f));Text("${cart.values.sum()} unidades",color=Muted,fontSize=12.sp)}
+            if(products.isEmpty())EmptyState("No hay productos","Primero añade productos al inventario.")
+            else LazyColumn(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(7.dp),contentPadding=PaddingValues(bottom=8.dp)){
+                items(products,key={it.id}){p->val q=cart[p.id]?:0
+                    Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(14.dp)){Row(Modifier.fillMaxWidth().padding(12.dp),verticalAlignment=Alignment.CenterVertically){
+                        Column(Modifier.weight(1f)){Text(p.name,color=Navy,fontWeight=FontWeight.SemiBold);Text("${money(p.price)} • Stock: ${p.stock}",color=Muted,fontSize=12.sp)}
+                        IconButton(onClick={cart=if(q<=1)cart-p.id else cart+(p.id to q-1)},enabled=q>0){Icon(Icons.Default.RemoveCircleOutline,null)}
+                        Text(q.toString(),fontWeight=FontWeight.Bold,color=Navy)
+                        IconButton(onClick={if(q<p.stock)cart=cart+(p.id to q+1)}){Icon(Icons.Default.AddCircle,null,tint=Blue)}
+                    }}
                 }
+            }
+            Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(16.dp)){
+                Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+                    Text("Forma de pago",color=Navy,fontWeight=FontWeight.SemiBold)
+                    Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){listOf("Efectivo","Transferencia","Otro").forEach{FilterChip(selected=payment==it,onClick={payment=it},label={Text(it)})}}
+                    OutlinedTextField(note,{note=it},modifier=Modifier.fillMaxWidth(),label={Text("Nota (opcional)")},singleLine=true)
+                    Row(verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text("Total",color=Muted);Text(money(total),fontSize=23.sp,fontWeight=FontWeight.Bold,color=Navy)};Button(onClick={
+                        val lines=cart.mapNotNull{(id,q)->products.find{it.id==id}?.let{SaleLine(it.id,it.name,q,it.price,it.buyPrice)}}
+                        val profit=lines.sumOf{(it.unitPrice-it.unitCost)*it.quantity}
+                        val sale=Sale(UUID.randomUUID().toString(),System.currentTimeMillis(),lines,total,profit,payment,note.trim())
+                        val updated=products.map{p->val qty=cart[p.id]?:0;if(qty>0)p.copy(stock=p.stock-qty)else p}
+                        onSave(sale,updated);cart=emptyMap();note="";tab="Historial"
+                    },enabled=cart.isNotEmpty()&&cart.all{(id,q)->q>0&&(products.find{it.id==id}?.stock?:0)>=q}){Text("Registrar venta")}}
+                }
+            }
+        }else{
+            if(sales.isEmpty())EmptyState("Sin ventas todavía","Las ventas registradas aparecerán aquí.")
+            else LazyColumn(verticalArrangement=Arrangement.spacedBy(8.dp),contentPadding=PaddingValues(bottom=20.dp)){
+                items(sales.reversed(),key={it.id}){s->Card(Modifier.fillMaxWidth().clickable{detail=s},colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(14.dp)){
+                    Row(Modifier.padding(15.dp),verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text(dateText(s.date),color=Muted,fontSize=11.sp);Text(s.lines.joinToString{ "${it.quantity} × ${it.name}" },color=Navy,fontWeight=FontWeight.Medium);Text(s.payment,color=Muted,fontSize=11.sp)};Text(money(s.total),color=Green,fontWeight=FontWeight.Bold)}
+                }}
             }
         }
     }
-    if (show) ProductDialog(onDismiss = { show = false }, onSave = { onAdd(it); show = false })
+    detail?.let{s->AlertDialog(onDismissRequest={detail=null},title={Text("Detalle de venta")},text={Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
+        Text(dateText(s.date),color=Muted,fontSize=12.sp)
+        s.lines.forEach{l->Row{Text("${l.quantity} × ${l.name}",Modifier.weight(1f),color=Navy);Text(money(l.unitPrice*l.quantity),color=Navy)}}
+        Divider();Row{Text("Total",Modifier.weight(1f),fontWeight=FontWeight.Bold);Text(money(s.total),fontWeight=FontWeight.Bold)}
+        Text("Ganancia estimada: ${money(s.profit)}",color=Green);Text("Pago: ${s.payment}",color=Muted);if(s.note.isNotBlank())Text("Nota: ${s.note}")
+    }},confirmButton={TextButton(onClick={detail=null}){Text("Cerrar")}})}
 }
 
-@Composable
-fun ProductDialog(onDismiss: () -> Unit, onSave: (Product) -> Unit) {
-    var name by remember { mutableStateOf("") }; var price by remember { mutableStateOf("") }; var stock by remember { mutableStateOf("") }
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("Nuevo producto") }, text = {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedTextField(name, { name = it }, label = { Text("Nombre") }, singleLine = true)
-            OutlinedTextField(price, { price = it }, label = { Text("Precio") }, singleLine = true)
-            OutlinedTextField(stock, { stock = it }, label = { Text("Cantidad disponible") }, singleLine = true)
-        }
-    }, confirmButton = { TextButton(onClick = { val p = price.replace(",", ".").toDoubleOrNull(); val s = stock.toIntOrNull(); if (name.isNotBlank() && p != null && p >= 0 && s != null && s >= 0) onSave(Product(name.trim(), p, s)) }, enabled = name.isNotBlank() && price.replace(",", ".").toDoubleOrNull() != null && stock.toIntOrNull() != null) { Text("Guardar") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } })
+@Composable private fun MoreScreen(products:List<Product>,sales:List<Sale>,qrUri:String?,paymentName:String,modifier:Modifier=Modifier,onRestore:(List<Product>,List<Sale>)->Unit,onQr:(String?)->Unit,onPaymentName:(String)->Unit){
+    val context= LocalContext.current;var message by remember{mutableStateOf<String?>(null)}
+    val createBackup=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")){uri->
+        if(uri!=null)runCatching{val root=JSONObject().put("format","business_manager_backup").put("version",2).put("products",productsJson(products)).put("sales",salesJson(sales));context.contentResolver.openOutputStream(uri)?.use{it.write(root.toString(2).toByteArray())}?:error("No se pudo guardar")}.onSuccess{message="Copia creada correctamente."}.onFailure{message="Error: ${it.message}"}}
+    val restoreBackup=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->
+        if(uri!=null)runCatching{val raw=context.contentResolver.openInputStream(uri)?.bufferedReader()?.use{it.readText()}?:error("No se pudo leer");val root=JSONObject(raw);require(root.optString("format")=="business_manager_backup");Pair(loadProducts(root.getJSONArray("products").toString()),loadSales(root.getJSONArray("sales").toString()))}.onSuccess{onRestore(it.first,it.second);message="Copia restaurada. Los datos actuales fueron reemplazados."}.onFailure{message="No se pudo restaurar: ${it.message}"}}
+    val qrPicker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->if(uri!=null){runCatching{context.contentResolver.takePersistableUriPermission(uri,android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)};onQr(uri.toString())}}
+    val bitmap=remember(qrUri){runCatching{qrUri?.let{context.contentResolver.openInputStream(Uri.parse(it))?.use{stream->BitmapFactory.decodeStream(stream)?.asImageBitmap()}}}.getOrNull()}
+    LazyColumn(modifier.fillMaxSize().padding(horizontal=18.dp),contentPadding=PaddingValues(top=24.dp,bottom=28.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+        item{PageHeader("Más","Herramientas y configuración")}
+        item{SectionTitle("Cobros y transferencias")}
+        item{Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(16.dp)){Column(Modifier.fillMaxWidth().padding(15.dp),verticalArrangement=Arrangement.spacedBy(9.dp)){
+            Text("Datos de cobro",color=Navy,fontWeight=FontWeight.SemiBold)
+            OutlinedTextField(paymentName,onPaymentName,modifier=Modifier.fillMaxWidth(),label={Text("Titular o referencia de pago")},singleLine=true)
+            if(bitmap!=null)Image(bitmap,null,Modifier.fillMaxWidth().heightIn(max=220.dp),alignment=Alignment.Center)
+            else Text("No has añadido un QR todavía.",color=Muted,fontSize=12.sp)
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedButton(onClick={qrPicker.launch(arrayOf("image/*"))},modifier=Modifier.weight(1f)){Icon(Icons.Default.QrCode,null);Spacer(Modifier.width(5.dp));Text("Añadir QR")};if(qrUri!=null)TextButton(onClick={onQr(null)}){Text("Quitar")}}
+            Text("El QR se guarda solo en este teléfono. Al registrar una venta, el pago por transferencia se marca según tu confirmación.",color=Muted,fontSize=11.sp)
+        }}}
+        item{SectionTitle("Gestión")}
+        item{InfoCard(Icons.Default.People,"Clientes","Módulo pendiente de desarrollo")}
+        item{InfoCard(Icons.Default.LocalShipping,"Proveedores","Módulo pendiente de desarrollo")}
+        item{InfoCard(Icons.Default.ReceiptLong,"Gastos","Módulo pendiente de desarrollo")}
+        item{InfoCard(Icons.Default.Handyman,"Servicios y encargos","Módulo pendiente de desarrollo")}
+        item{InfoCard(Icons.Default.QueryStats,"Estadísticas","Resumen de ventas: ${sales.size} operaciones • ${products.size} productos")}
+        item{SectionTitle("Tus datos")}
+        item{Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(16.dp)){Column(Modifier.padding(15.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+            Row(verticalAlignment=Alignment.CenterVertically){Icon(Icons.Default.Backup,null,tint=Blue);Spacer(Modifier.width(10.dp));Column{Text("Copias de seguridad",fontWeight=FontWeight.SemiBold,color=Navy);Text("Exporta o restaura productos e historial",fontSize=12.sp,color=Muted)}}
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedButton(onClick={createBackup.launch("BusinessManager_${SimpleDateFormat("yyyyMMdd_HHmm",Locale.US).format(Date())}.json")},modifier=Modifier.weight(1f)){Text("Crear copia")};Button(onClick={restoreBackup.launch(arrayOf("application/json","text/*"))},modifier=Modifier.weight(1f)){Text("Restaurar")}}
+            Text("La restauración reemplaza los productos y las ventas. El QR y otros datos privados no se incluyen.",fontSize=11.sp,color=Muted)
+        }}}
+        item{InfoCard(Icons.Default.Lock,"Privacidad local","Sin cuenta ni servidor. Tus datos permanecen en este dispositivo.")}
+    }
+    message?.let{AlertDialog(onDismissRequest={message=null},title={Text("Business Manager")},text={Text(it)},confirmButton={TextButton(onClick={message=null}){Text("Aceptar")}})}
 }
-
-@Composable
-fun SalesScreen(sales: List<Sale>, modifier: Modifier = Modifier, onAdd: (Sale) -> Unit) {
-    var show by remember { mutableStateOf(false) }
-    Column(modifier.fillMaxSize().padding(20.dp)) {
-        Text("Ventas", fontSize = 27.sp, fontWeight = FontWeight.Bold, color = Navy)
-        Text("Historial de operaciones", color = Color.Gray)
-        Spacer(Modifier.height(16.dp))
-        Button(onClick = { show = true }, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Add, null); Spacer(Modifier.width(8.dp)); Text("Registrar venta") }
-        Spacer(Modifier.height(12.dp))
-        if (sales.isEmpty()) EmptyState("Aún no hay ventas", "Registra tu primera venta para verla aquí.")
-        else LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(sales.reversed()) { sale ->
-                Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
-                    Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(sale.description, Modifier.weight(1f), color = Navy, fontWeight = FontWeight.Medium)
-                        Text(money(sale.amount), color = Green, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        }
-    }
-    if (show) SaleDialog(onDismiss = { show = false }, onSave = { onAdd(it); show = false })
-}
-
-@Composable
-fun SaleDialog(onDismiss: () -> Unit, onSave: (Sale) -> Unit) {
-    var description by remember { mutableStateOf("") }; var amount by remember { mutableStateOf("") }
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("Registrar venta") }, text = {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedTextField(description, { description = it }, label = { Text("Concepto o producto") }, singleLine = true)
-            OutlinedTextField(amount, { amount = it }, label = { Text("Importe") }, singleLine = true)
-        }
-    }, confirmButton = { TextButton(onClick = { val n = amount.replace(",", ".").toDoubleOrNull(); if (description.isNotBlank() && n != null && n >= 0) onSave(Sale(description.trim(), n)) }, enabled = description.isNotBlank() && amount.replace(",", ".").toDoubleOrNull() != null) { Text("Guardar") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancelar") } })
-}
-
-@Composable
-fun EmptyState(title: String, message: String) {
-    Column(Modifier.fillMaxWidth().padding(vertical = 54.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Icon(Icons.Default.Inbox, null, tint = Color.LightGray, modifier = Modifier.size(42.dp))
-        Spacer(Modifier.height(12.dp)); Text(title, fontWeight = FontWeight.SemiBold, color = Navy)
-        Text(message, color = Color.Gray, fontSize = 13.sp)
-    }
-}
-
-@Composable
-fun MoreScreen(
-    products: List<Product>,
-    sales: List<Sale>,
-    modifier: Modifier = Modifier,
-    onRestore: (List<Product>, List<Sale>) -> Unit
-) {
-    val context = LocalContext.current
-    var message by remember { mutableStateOf<String?>(null) }
-    val createBackup = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json")
-    ) { uri: Uri? ->
-        if (uri != null) {
-            runCatching {
-                val root = JSONObject()
-                    .put("format", "business_manager_backup")
-                    .put("version", 1)
-                    .put("products", JSONArray().apply {
-                        products.forEach { p -> put(JSONObject().put("name", p.name).put("price", p.price).put("stock", p.stock)) }
-                    })
-                    .put("sales", JSONArray().apply {
-                        sales.forEach { sale -> put(JSONObject().put("description", sale.description).put("amount", sale.amount)) }
-                    })
-                context.contentResolver.openOutputStream(uri)?.use { it.write(root.toString(2).toByteArray(Charsets.UTF_8)) }
-                    ?: error("No se pudo abrir el archivo")
-            }.onSuccess { message = "Copia de seguridad creada correctamente." }
-             .onFailure { message = "No se pudo crear la copia: ${it.message ?: "error"}" }
-        }
-    }
-    val restoreBackup = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            runCatching {
-                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                    ?: error("No se pudo leer el archivo")
-                val root = JSONObject(raw)
-                require(root.optString("format") == "business_manager_backup") { "El archivo no es una copia de Business Manager" }
-                val pArray = root.getJSONArray("products")
-                val sArray = root.getJSONArray("sales")
-                val restoredProducts = (0 until pArray.length()).map { i ->
-                    val o = pArray.getJSONObject(i)
-                    Product(o.getString("name"), o.getDouble("price"), o.getInt("stock"))
-                }
-                val restoredSales = (0 until sArray.length()).map { i ->
-                    val o = sArray.getJSONObject(i)
-                    Sale(o.getString("description"), o.getDouble("amount"))
-                }
-                Pair(restoredProducts, restoredSales)
-            }.onSuccess { data ->
-                onRestore(data.first, data.second)
-                message = "Copia restaurada. Se reemplazaron los productos y el historial actuales."
-            }.onFailure { message = "No se pudo restaurar la copia: ${it.message ?: "archivo inválido"}" }
-        }
-    }
-
-    LazyColumn(modifier.fillMaxSize().padding(horizontal = 20.dp), contentPadding = PaddingValues(top = 26.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        item {
-            Text("Más", fontSize = 27.sp, fontWeight = FontWeight.Bold, color = Navy)
-            Text("Herramientas para administrar tu negocio", color = Color.Gray)
-        }
-        item { SectionTitle("Gestión del negocio") }
-        item { MoreItem(Icons.Default.People, "Clientes", "Contactos y datos de clientes", "En preparación") }
-        item { MoreItem(Icons.Default.LocalShipping, "Proveedores", "Personas y negocios que te suministran", "En preparación") }
-        item { MoreItem(Icons.Default.ReceiptLong, "Gastos", "Registra y consulta el dinero que sale", "En preparación") }
-        item { MoreItem(Icons.Default.Handyman, "Servicios y encargos", "Control de trabajos pendientes", "En preparación") }
-        item { SectionTitle("Control y cobros") }
-        item { MoreItem(Icons.Default.QueryStats, "Estadísticas", "Resumen de ventas y ganancias", "En preparación") }
-        item { MoreItem(Icons.Default.QrCode, "Transferencias y QR", "Configura tus datos y métodos de cobro", "En preparación") }
-        item { SectionTitle("Tus datos") }
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
-                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Backup, tint = Blue, contentDescription = null)
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text("Copias de seguridad", color = Navy, fontWeight = FontWeight.SemiBold)
-                            Text("Guarda productos e historial en un archivo", color = Color.Gray, fontSize = 12.sp)
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = {
-                            val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-                            createBackup.launch("BusinessManager_$stamp.json")
-                        }, modifier = Modifier.weight(1f)) { Icon(Icons.Default.FileDownload, null); Spacer(Modifier.width(6.dp)); Text("Crear copia") }
-                        Button(onClick = { restoreBackup.launch(arrayOf("application/json", "text/*")) }, modifier = Modifier.weight(1f)) { Icon(Icons.Default.Restore, null); Spacer(Modifier.width(6.dp)); Text("Restaurar") }
-                    }
-                    Text("La restauración reemplaza los productos y el historial actuales. Los SMS y otros datos privados no se incluyen.", color = Color.Gray, fontSize = 11.sp)
-                }
-            }
-        }
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
-                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Lock, null, tint = Green)
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text("Privacidad local", color = Navy, fontWeight = FontWeight.SemiBold)
-                        Text("Los datos permanecen en este teléfono. La copia solo se crea cuando tú lo solicitas.", color = Color.Gray, fontSize = 12.sp)
-                    }
-                }
-            }
-        }
-    }
-    message?.let { msg ->
-        AlertDialog(onDismissRequest = { message = null }, title = { Text("Copias de seguridad") }, text = { Text(msg) }, confirmButton = { TextButton(onClick = { message = null }) { Text("Aceptar") } })
-    }
-}
-
-@Composable
-private fun MoreItem(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    title: String,
-    subtitle: String,
-    status: String
-) {
-    Card(colors = CardDefaults.cardColors(containerColor = Color.White), shape = RoundedCornerShape(16.dp)) {
-        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(42.dp).background(Color(0xFFEAF0FF), RoundedCornerShape(13.dp)), contentAlignment = Alignment.Center) {
-                Icon(icon, null, tint = Blue)
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(title, color = Navy, fontWeight = FontWeight.SemiBold)
-                Text(subtitle, color = Color.Gray, fontSize = 11.sp)
-            }
-            Text(status, color = Color.Gray, fontSize = 10.sp)
-        }
-    }
-}
+@Composable private fun InfoCard(icon:androidx.compose.ui.graphics.vector.ImageVector,title:String,subtitle:String){Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(15.dp)){Row(Modifier.fillMaxWidth().padding(15.dp),verticalAlignment=Alignment.CenterVertically){Icon(icon,null,tint=Blue);Spacer(Modifier.width(12.dp));Column{Text(title,color=Navy,fontWeight=FontWeight.SemiBold);Text(subtitle,color=Muted,fontSize=12.sp)}}}}
+@Composable private fun EmptyState(title:String,message:String){Column(Modifier.fillMaxWidth().padding(vertical=34.dp),horizontalAlignment=Alignment.CenterHorizontally){Icon(Icons.Default.Inbox,null,tint=Color.LightGray,modifier=Modifier.size(40.dp));Spacer(Modifier.height(10.dp));Text(title,color=Navy,fontWeight=FontWeight.SemiBold);Text(message,color=Muted,fontSize=12.sp)}}
