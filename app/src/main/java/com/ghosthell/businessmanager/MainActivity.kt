@@ -1,6 +1,9 @@
 package com.ghosthell.businessmanager
 
 import android.os.Bundle
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.core.app.ActivityCompat
 import android.net.Uri
 import android.graphics.BitmapFactory
 import androidx.activity.ComponentActivity
@@ -44,7 +47,7 @@ private val Muted = Color(0xFF718096)
 
 data class Product(val id:String, val name:String, val price:Double, val buyPrice:Double, val stock:Int, val category:String)
 data class SaleLine(val productId:String, val name:String, val quantity:Int, val unitPrice:Double, val unitCost:Double)
-data class Sale(val id:String, val date:Long, val lines:List<SaleLine>, val total:Double, val profit:Double, val payment:String, val note:String)
+data class Sale(val id:String, val date:Long, val lines:List<SaleLine>, val total:Double, val profit:Double, val payment:String, val note:String, val status:String = "Pagada")
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -78,7 +81,7 @@ class MainActivity : ComponentActivity() {
                         else -> MoreScreen(products,sales,qrUri,paymentName,Modifier.padding(padding),
                             onRestore={p,s->products=p;sales=s;saveProducts();saveSales()},
                             onQr={uri->qrUri=uri;prefs.edit().putString("payment_qr",uri).apply()},
-                            onPaymentName={name->paymentName=name;prefs.edit().putString("payment_name",name).apply()})
+                            onPaymentName={name->paymentName=name;prefs.edit().putString("payment_name",name).apply()},onSmsPermission={ActivityCompat.requestPermissions(this@MainActivity,arrayOf(Manifest.permission.RECEIVE_SMS),4101)},smsAllowed=ActivityCompat.checkSelfPermission(this@MainActivity,Manifest.permission.RECEIVE_SMS)==PackageManager.PERMISSION_GRANTED)
                     }
                 }
             }
@@ -87,7 +90,7 @@ class MainActivity : ComponentActivity() {
 }
 
 private fun productsJson(products:List<Product>)=JSONArray().apply{products.forEach{put(JSONObject().put("id",it.id).put("name",it.name).put("price",it.price).put("buyPrice",it.buyPrice).put("stock",it.stock).put("category",it.category))}}
-private fun salesJson(sales:List<Sale>)=JSONArray().apply{sales.forEach{s->put(JSONObject().put("id",s.id).put("date",s.date).put("total",s.total).put("profit",s.profit).put("payment",s.payment).put("note",s.note).put("lines",JSONArray().apply{s.lines.forEach{l->put(JSONObject().put("productId",l.productId).put("name",l.name).put("quantity",l.quantity).put("unitPrice",l.unitPrice).put("unitCost",l.unitCost))}}))}}
+private fun salesJson(sales:List<Sale>)=JSONArray().apply{sales.forEach{s->put(JSONObject().put("id",s.id).put("date",s.date).put("total",s.total).put("profit",s.profit).put("payment",s.payment).put("note",s.note).put("status",s.status).put("lines",JSONArray().apply{s.lines.forEach{l->put(JSONObject().put("productId",l.productId).put("name",l.name).put("quantity",l.quantity).put("unitPrice",l.unitPrice).put("unitCost",l.unitCost))}}))}}
 private fun loadProducts(raw:String):List<Product> = runCatching {
     val a=JSONArray(raw);(0 until a.length()).map{i->val o=a.getJSONObject(i);Product(o.optString("id",UUID.randomUUID().toString()),o.getString("name"),o.getDouble("price"),o.optDouble("buyPrice",0.0),o.optInt("stock",0),o.optString("category",""))}
 }.getOrDefault(emptyList())
@@ -95,7 +98,7 @@ private fun loadSales(raw:String):List<Sale> = runCatching {
     val a=JSONArray(raw);(0 until a.length()).map{i->val o=a.getJSONObject(i)
         val lines=if(o.has("lines")){val la=o.getJSONArray("lines");(0 until la.length()).map{j->val l=la.getJSONObject(j);SaleLine(l.optString("productId",""),l.getString("name"),l.getInt("quantity"),l.getDouble("unitPrice"),l.optDouble("unitCost",0.0))}}
         else listOf(SaleLine("",o.optString("description","Venta anterior"),1,o.optDouble("amount",0.0),0.0))
-        Sale(o.optString("id",UUID.randomUUID().toString()),o.optLong("date",System.currentTimeMillis()),lines,o.optDouble("total",o.optDouble("amount",0.0)),o.optDouble("profit",0.0),o.optString("payment","Anterior"),o.optString("note",""))
+        Sale(o.optString("id",UUID.randomUUID().toString()),o.optLong("date",System.currentTimeMillis()),lines,o.optDouble("total",o.optDouble("amount",0.0)),o.optDouble("profit",0.0),o.optString("payment","Anterior"),o.optString("note",""),o.optString("status","Pagada"))
     }
 }.getOrDefault(emptyList())
 private fun money(v:Double):String=NumberFormat.getCurrencyInstance(Locale("es","CU")).format(v)
@@ -185,7 +188,7 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
                     Row(verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text("Total",color=Muted);Text(money(total),fontSize=23.sp,fontWeight=FontWeight.Bold,color=Navy)};Button(onClick={
                         val lines=cart.mapNotNull{(id,q)->products.find{it.id==id}?.let{SaleLine(it.id,it.name,q,it.price,it.buyPrice)}}
                         val profit=lines.sumOf{(it.unitPrice-it.unitCost)*it.quantity}
-                        val sale=Sale(UUID.randomUUID().toString(),System.currentTimeMillis(),lines,total,profit,payment,note.trim())
+                        val sale=Sale(UUID.randomUUID().toString(),System.currentTimeMillis(),lines,total,profit,payment,note.trim(),if(payment=="Transferencia")"Pendiente de transferencia" else "Pagada")
                         val updated=products.map{p->val qty=cart[p.id]?:0;if(qty>0)p.copy(stock=p.stock-qty)else p}
                         onSave(sale,updated);cart=emptyMap();note="";tab="Historial"
                     },enabled=cart.isNotEmpty()&&cart.all{(id,q)->q>0&&(products.find{it.id==id}?.stock?:0)>=q}){Text("Registrar venta")}}
@@ -195,7 +198,7 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
             if(sales.isEmpty())EmptyState("Sin ventas todavía","Las ventas registradas aparecerán aquí.")
             else LazyColumn(verticalArrangement=Arrangement.spacedBy(8.dp),contentPadding=PaddingValues(bottom=20.dp)){
                 items(sales.reversed(),key={it.id}){s->Card(Modifier.fillMaxWidth().clickable{detail=s},colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(14.dp)){
-                    Row(Modifier.padding(15.dp),verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text(dateText(s.date),color=Muted,fontSize=11.sp);Text(s.lines.joinToString{ "${it.quantity} × ${it.name}" },color=Navy,fontWeight=FontWeight.Medium);Text(s.payment,color=Muted,fontSize=11.sp)};Text(money(s.total),color=Green,fontWeight=FontWeight.Bold)}
+                    Row(Modifier.padding(15.dp),verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text(dateText(s.date),color=Muted,fontSize=11.sp);Text(s.lines.joinToString{ "${it.quantity} × ${it.name}" },color=Navy,fontWeight=FontWeight.Medium);Text("${s.payment} • ${s.status}",color=if(s.status=="Pagada"||s.status=="Cobrado por SMS")Green else Color(0xFFB45309),fontSize=11.sp)};Text(money(s.total),color=Green,fontWeight=FontWeight.Bold)}
                 }}
             }
         }
@@ -204,11 +207,11 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
         Text(dateText(s.date),color=Muted,fontSize=12.sp)
         s.lines.forEach{l->Row{Text("${l.quantity} × ${l.name}",Modifier.weight(1f),color=Navy);Text(money(l.unitPrice*l.quantity),color=Navy)}}
         Divider();Row{Text("Total",Modifier.weight(1f),fontWeight=FontWeight.Bold);Text(money(s.total),fontWeight=FontWeight.Bold)}
-        Text("Ganancia estimada: ${money(s.profit)}",color=Green);Text("Pago: ${s.payment}",color=Muted);if(s.note.isNotBlank())Text("Nota: ${s.note}")
+        Text("Ganancia estimada: ${money(s.profit)}",color=Green);Text("Pago: ${s.payment} • ${s.status}",color=Muted);if(s.note.isNotBlank())Text("Nota: ${s.note}")
     }},confirmButton={TextButton(onClick={detail=null}){Text("Cerrar")}})}
 }
 
-@Composable private fun MoreScreen(products:List<Product>,sales:List<Sale>,qrUri:String?,paymentName:String,modifier:Modifier=Modifier,onRestore:(List<Product>,List<Sale>)->Unit,onQr:(String?)->Unit,onPaymentName:(String)->Unit){
+@Composable private fun MoreScreen(products:List<Product>,sales:List<Sale>,qrUri:String?,paymentName:String,modifier:Modifier=Modifier,onRestore:(List<Product>,List<Sale>)->Unit,onQr:(String?)->Unit,onPaymentName:(String)->Unit,onSmsPermission:()->Unit,smsAllowed:Boolean){
     val context= LocalContext.current;var message by remember{mutableStateOf<String?>(null)}
     val createBackup=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")){uri->
         if(uri!=null)runCatching{val root=JSONObject().put("format","business_manager_backup").put("version",2).put("products",productsJson(products)).put("sales",salesJson(sales));context.contentResolver.openOutputStream(uri)?.use{it.write(root.toString(2).toByteArray())}?:error("No se pudo guardar")}.onSuccess{message="Copia creada correctamente."}.onFailure{message="Error: ${it.message}"}}
@@ -225,9 +228,9 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
             if(bitmap!=null)Image(bitmap,null,Modifier.fillMaxWidth().heightIn(max=220.dp),alignment=Alignment.Center)
             else Text("No has añadido un QR todavía.",color=Muted,fontSize=12.sp)
             Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedButton(onClick={qrPicker.launch(arrayOf("image/*"))},modifier=Modifier.weight(1f)){Icon(Icons.Default.QrCode,null);Spacer(Modifier.width(5.dp));Text("Añadir QR")};if(qrUri!=null)TextButton(onClick={onQr(null)}){Text("Quitar")}}
-            Text("El QR se guarda solo en este teléfono. Al registrar una venta, el pago por transferencia se marca según tu confirmación.",color=Muted,fontSize=11.sp)
+            Text("El QR se guarda solo en este teléfono. Las ventas por transferencia quedan pendientes hasta confirmar el cobro.",color=Muted,fontSize=11.sp)
         }}}
-        item{SectionTitle("Gestión")}
+        item{Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(16.dp)){Column(Modifier.padding(15.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){Text("Confirmación automática por SMS",color=Navy,fontWeight=FontWeight.SemiBold);Text(if(smsAllowed)"Permiso concedido. Los SMS nuevos de PAGOxMOVIL podrán conciliarse localmente." else "Permite recibir y analizar SMS nuevos para buscar pagos coincidentes. Los mensajes no se envían a ningún servidor.",color=Muted,fontSize=12.sp);Button(onClick=onSmsPermission,enabled=!smsAllowed){Text(if(smsAllowed)"Permiso concedido" else "Permitir lectura de SMS")}}}}\n        item{SectionTitle("Gestión")}
         item{InfoCard(Icons.Default.People,"Clientes","Módulo pendiente de desarrollo")}
         item{InfoCard(Icons.Default.LocalShipping,"Proveedores","Módulo pendiente de desarrollo")}
         item{InfoCard(Icons.Default.ReceiptLong,"Gastos","Módulo pendiente de desarrollo")}
