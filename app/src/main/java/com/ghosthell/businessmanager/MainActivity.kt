@@ -59,6 +59,8 @@ class MainActivity : ComponentActivity() {
             var page by remember { mutableStateOf("Inicio") }
             var qrUri by remember { mutableStateOf(prefs.getString("payment_qr", null)) }
             var paymentName by remember { mutableStateOf(prefs.getString("payment_name", "") ?: "") }
+            var smsAllowed by remember { mutableStateOf(ActivityCompat.checkSelfPermission(this@MainActivity,Manifest.permission.RECEIVE_SMS)==PackageManager.PERMISSION_GRANTED) }
+            val smsPermissionLauncher=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){ granted->smsAllowed=granted }
             fun saveProducts() { prefs.edit().putString("products", productsJson(products).toString()).apply() }
             fun saveSales() { prefs.edit().putString("sales", salesJson(sales).toString()).apply() }
             MaterialTheme(colorScheme = lightColorScheme(primary=Blue, secondary=Navy, background=Canvas, surface=Color.White)) {
@@ -81,7 +83,7 @@ class MainActivity : ComponentActivity() {
                         else -> MoreScreen(products,sales,qrUri,paymentName,Modifier.padding(padding),
                             onRestore={p,s->products=p;sales=s;saveProducts();saveSales()},
                             onQr={uri->qrUri=uri;prefs.edit().putString("payment_qr",uri).apply()},
-                            onPaymentName={name->paymentName=name;prefs.edit().putString("payment_name",name).apply()},onSmsPermission={ActivityCompat.requestPermissions(this@MainActivity,arrayOf(Manifest.permission.RECEIVE_SMS),4101)},smsAllowed=ActivityCompat.checkSelfPermission(this@MainActivity,Manifest.permission.RECEIVE_SMS)==PackageManager.PERMISSION_GRANTED)
+                            onPaymentName={name->paymentName=name;prefs.edit().putString("payment_name",name).apply()},onSmsPermission={smsPermissionLauncher.launch(Manifest.permission.RECEIVE_SMS)},smsAllowed=smsAllowed)
                     }
                 }
             }
