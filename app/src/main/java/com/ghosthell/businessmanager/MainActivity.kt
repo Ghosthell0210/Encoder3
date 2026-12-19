@@ -80,7 +80,7 @@ class MainActivity : ComponentActivity() {
                             onAdd={p->products=products+p;saveProducts()},
                             onUpdate={p->products=products.map{if(it.id==p.id)p else it};saveProducts()},
                             onDelete={id->products=products.filterNot{it.id==id};saveProducts()})
-                        "Ventas" -> SalesScreen(products,sales,qrUri,paymentName,Modifier.padding(padding),onSave={sale,updated->sales=sales+sale;products=updated;saveSales();saveProducts()})
+                        "Ventas" -> SalesScreen(products,sales,qrUri,paymentName,Modifier.padding(padding),onSave={sale,updated->sales=sales+sale;products=updated;saveSales();saveProducts()},onMarkPaid={id->sales=sales.map{if(it.id==id)it.copy(status="Pagada")else it};saveSales()})
                         else -> MoreScreen(products,sales,qrUri,paymentName,Modifier.padding(padding),
                             onRestore={p,s->products=p;sales=s;saveProducts();saveSales()},
                             onQr={uri->qrUri=uri;prefs.edit().putString("payment_qr",uri).apply()},
@@ -113,15 +113,16 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
     Card(modifier,colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(18.dp)){Column(Modifier.padding(16.dp)){Icon(icon,null,tint=Blue);Spacer(Modifier.height(8.dp));Text(value,fontSize=22.sp,fontWeight=FontWeight.Bold,color=Navy);Text(title,color=Muted,fontSize=12.sp)}}
 }
 @Composable private fun HomeScreen(products:List<Product>,sales:List<Sale>,modifier:Modifier=Modifier,onProducts:()->Unit,onSales:()->Unit){
-    val revenue=sales.sumOf{it.total};val profit=sales.sumOf{it.profit}
+    val paid=sales.filter{it.status=="Pagada"||it.status=="Cobrado por SMS"};val revenue=paid.sumOf{it.total};val profit=paid.sumOf{it.profit};val pending=sales.filter{it.status=="Pendiente de transferencia"}
     LazyColumn(modifier.fillMaxSize().padding(horizontal=18.dp),contentPadding=PaddingValues(top=26.dp,bottom=24.dp),verticalArrangement=Arrangement.spacedBy(15.dp)){
         item{Text("BUSINESS MANAGER",color=Blue,fontSize=12.sp,fontWeight=FontWeight.Bold,letterSpacing=1.4.sp);Text("Tu negocio, bajo control.",fontSize=26.sp,fontWeight=FontWeight.Bold,color=Navy);Text("Resumen de tu actividad",color=Muted)}
-        item{Card(colors=CardDefaults.cardColors(containerColor=Navy),shape=RoundedCornerShape(22.dp)){Column(Modifier.fillMaxWidth().padding(20.dp)){Text("VENTAS ACUMULADAS",color=Color(0xFFCAD7EC),fontSize=12.sp,fontWeight=FontWeight.Bold);Text(money(revenue),color=Color.White,fontSize=29.sp,fontWeight=FontWeight.Bold);Spacer(Modifier.height(8.dp));Text("${sales.size} ventas registradas",color=Color(0xFFD5DEED),fontSize=12.sp)}}}
+        item{Card(colors=CardDefaults.cardColors(containerColor=Navy),shape=RoundedCornerShape(22.dp)){Column(Modifier.fillMaxWidth().padding(20.dp)){Text("VENTAS ACUMULADAS",color=Color(0xFFCAD7EC),fontSize=12.sp,fontWeight=FontWeight.Bold);Text(money(revenue),color=Color.White,fontSize=29.sp,fontWeight=FontWeight.Bold);Spacer(Modifier.height(8.dp));Text("${paid.size} ventas cobradas • ${pending.size} pendientes",color=Color(0xFFD5DEED),fontSize=12.sp)}}}
         item{Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){StatCard("Productos",products.size.toString(),Icons.Default.Inventory2,Modifier.weight(1f));StatCard("Ganancia estimada",money(profit),Icons.Default.TrendingUp,Modifier.weight(1f))}}
         item{Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){StatCard("Unidades en stock",products.sumOf{it.stock}.toString(),Icons.Default.Warehouse,Modifier.weight(1f));StatCard("Ventas",sales.size.toString(),Icons.Default.ReceiptLong,Modifier.weight(1f))}}
         item{SectionTitle("Accesos rápidos")}
         item{ActionCard("Inventario","Gestiona productos, precios y existencias",Icons.Default.Inventory2,onProducts)}
         item{ActionCard("Registrar venta","Añade productos al carrito y cobra",Icons.Default.AddShoppingCart,onSales)}
+        if(products.any{it.stock<=3})item{Card(colors=CardDefaults.cardColors(containerColor=Color(0xFFFFF7E8)),shape=RoundedCornerShape(15.dp)){Row(Modifier.padding(14.dp),verticalAlignment=Alignment.CenterVertically){Icon(Icons.Default.WarningAmber,null,tint=Color(0xFFB45309));Spacer(Modifier.width(10.dp));Column{Text("Revisa el inventario",color=Navy,fontWeight=FontWeight.SemiBold);Text("${products.count{it.stock<=3}} productos tienen 3 unidades o menos.",color=Muted,fontSize=12.sp)}}}}
         item{Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(16.dp)){Row(Modifier.padding(15.dp),verticalAlignment=Alignment.CenterVertically){Icon(Icons.Default.Lock,null,tint=Green);Spacer(Modifier.width(10.dp));Column{Text("Tus datos son locales",fontWeight=FontWeight.SemiBold,color=Navy);Text("Se guardan en este dispositivo, sin cuenta ni servidor.",fontSize=12.sp,color=Muted)}}}}
     }
 }
@@ -163,10 +164,10 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
     }},confirmButton={TextButton(onClick={onSave(Product(existing?.id?:UUID.randomUUID().toString(),name.trim(),p!!,b,s!!,category.trim()))},enabled=name.isNotBlank()&&p!=null&&p>=0&&b>=0&&s!=null&&s>=0){Text("Guardar")}},dismissButton={Row{if(existing!=null)TextButton(onClick={onDelete(existing)}){Text("Eliminar")};TextButton(onClick=onDismiss){Text("Cancelar")}}})
 }
 
-@Composable private fun SalesScreen(products:List<Product>,sales:List<Sale>,qrUri:String?,paymentName:String,modifier:Modifier=Modifier,onSave:(Sale,List<Product>)->Unit){
+@Composable private fun SalesScreen(products:List<Product>,sales:List<Sale>,qrUri:String?,paymentName:String,modifier:Modifier=Modifier,onSave:(Sale,List<Product>)->Unit,onMarkPaid:(String)->Unit){
     val context= LocalContext.current
     val qrBitmap=remember(qrUri){runCatching{qrUri?.let{context.contentResolver.openInputStream(Uri.parse(it))?.use{stream->BitmapFactory.decodeStream(stream)?.asImageBitmap()}}}.getOrNull()}
-    var cart by remember{mutableStateOf<Map<String,Int>>(emptyMap())};var payment by remember{mutableStateOf("Efectivo")};var note by remember{mutableStateOf("")};var detail by remember{mutableStateOf<Sale?>(null)};var tab by remember{mutableStateOf("Nueva venta")}
+    var cart by remember{mutableStateOf<Map<String,Int>>(emptyMap())};var payment by remember{mutableStateOf("Efectivo")};var note by remember{mutableStateOf("")};var detail by remember{mutableStateOf<Sale?>(null)};var tab by remember{mutableStateOf("Nueva venta")};var historySearch by remember{mutableStateOf("")};var historyFilter by remember{mutableStateOf("Todas")}
     val total=cart.entries.sumOf{(id,q)->(products.find{it.id==id}?.price?:0.0)*q}
     Column(modifier.fillMaxSize().padding(horizontal=18.dp).padding(top=24.dp)){
         PageHeader("Ventas","Carrito, cobros e historial")
@@ -202,10 +203,15 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
             }
         }else{
             if(sales.isEmpty())EmptyState("Sin ventas todavía","Las ventas registradas aparecerán aquí.")
-            else LazyColumn(verticalArrangement=Arrangement.spacedBy(8.dp),contentPadding=PaddingValues(bottom=20.dp)){
-                items(sales.reversed(),key={it.id}){s->Card(Modifier.fillMaxWidth().clickable{detail=s},colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(14.dp)){
+            else Column(Modifier.weight(1f)){
+                OutlinedTextField(historySearch,{historySearch=it},modifier=Modifier.fillMaxWidth(),singleLine=true,placeholder={Text("Buscar por producto o nota")},leadingIcon={Icon(Icons.Default.Search,null)})
+                Row(horizontalArrangement=Arrangement.spacedBy(5.dp),modifier=Modifier.padding(vertical=8.dp)){listOf("Todas","Pagadas","Pendientes").forEach{f->FilterChip(selected=historyFilter==f,onClick={historyFilter=f},label={Text(f)})}}
+                val visibleSales=sales.filter{s->(historyFilter=="Todas"||(historyFilter=="Pagadas"&&(s.status=="Pagada"||s.status=="Cobrado por SMS"))||(historyFilter=="Pendientes"&&s.status=="Pendiente de transferencia"))&&(historySearch.isBlank()||s.lines.any{it.name.contains(historySearch,true)}||s.note.contains(historySearch,true))}.reversed()
+                if(visibleSales.isEmpty())EmptyState("No hay resultados","Prueba otro filtro o búsqueda.") else LazyColumn(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(8.dp),contentPadding=PaddingValues(bottom=20.dp)){
+                items(visibleSales,key={it.id}){s->Card(Modifier.fillMaxWidth().clickable{detail=s},colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(14.dp)){
                     Row(Modifier.padding(15.dp),verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text(dateText(s.date),color=Muted,fontSize=11.sp);Text(s.lines.joinToString{ "${it.quantity} × ${it.name}" },color=Navy,fontWeight=FontWeight.Medium);Text("${s.payment} • ${s.status}",color=if(s.status=="Pagada"||s.status=="Cobrado por SMS")Green else Color(0xFFB45309),fontSize=11.sp)};Text(money(s.total),color=Green,fontWeight=FontWeight.Bold)}
                 }}
+                }
             }
         }
     }
@@ -214,7 +220,7 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
         s.lines.forEach{l->Row{Text("${l.quantity} × ${l.name}",Modifier.weight(1f),color=Navy);Text(money(l.unitPrice*l.quantity),color=Navy)}}
         Divider();Row{Text("Total",Modifier.weight(1f),fontWeight=FontWeight.Bold);Text(money(s.total),fontWeight=FontWeight.Bold)}
         Text("Ganancia estimada: ${money(s.profit)}",color=Green);Text("Pago: ${s.payment} • ${s.status}",color=Muted);if(s.note.isNotBlank())Text("Nota: ${s.note}")
-    }},confirmButton={TextButton(onClick={detail=null}){Text("Cerrar")}})}
+    }},confirmButton={Row{if(s.status=="Pendiente de transferencia")TextButton(onClick={onMarkPaid(s.id);detail=null}){Text("Marcar pagada")};TextButton(onClick={detail=null}){Text("Cerrar")}}})}
 }
 
 @Composable private fun StatisticsScreen(products:List<Product>,sales:List<Sale>,modifier:Modifier=Modifier){
