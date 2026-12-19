@@ -18,14 +18,15 @@ class PaymentSmsReceiver : BroadcastReceiver() {
 
         val body = messages.joinToString(" ") { it.messageBody.orEmpty() }
         val normalized = body.lowercase(Locale.ROOT)
-        if (listOf("recibid", "acredit", "transferencia", "transferencia recibida", "ha recibido").none { normalized.contains(it) }) return
+        val paymentNotice = listOf("transferencia", "recargado", "recarga", "acredit", "recibid").any { normalized.contains(it) }
+        if (!paymentNotice) return
 
-        val amounts = Regex("(?<![\\d])(?:\\d{1,3}(?:[ .]\\d{3})+|\\d+)(?:[,.]\\d{1,2})?(?![\\d])")
-            .findAll(body)
-            .mapNotNull { match ->
-                val raw = match.value.replace(" ", "").replace(".", "").replace(",", ".")
-                raw.toDoubleOrNull()?.takeIf { it > 0.0 }
-            }.toSet()
+        // Only read amounts explicitly followed by CUP. This avoids treating phone,
+        // account, transaction ID or date numbers as the payment amount.
+        val amountMatches = Regex("(?i)([0-9][0-9., ]*)\\s*CUP\\b").findAll(body)
+        val amounts = amountMatches.mapNotNull { match ->
+            parseCupAmount(match.groupValues[1])
+        }.toSet()
         if (amounts.isEmpty()) return
 
         val prefs = context.getSharedPreferences("business_manager", Context.MODE_PRIVATE)
@@ -39,7 +40,9 @@ class PaymentSmsReceiver : BroadcastReceiver() {
         // Never assign a payment automatically when more than one pending sale has that amount.
         if (candidates.size != 1) return
 
-        val signature = (sender + "|" + body).hashCode().toString()
+        val transactionId = Regex("(?i)(?:Nro\\.?\\s*Transacci[oó]n|Id\\s*Transacci[oó]n)\\s*:?\\s*([A-Z0-9]+)")
+            .find(body)?.groupValues?.getOrNull(1)
+        val signature = transactionId ?: (sender + "|" + body).hashCode().toString()
         val processed = prefs.getStringSet("processed_payment_sms", emptySet())?.toMutableSet() ?: mutableSetOf()
         if (!processed.add(signature)) return
 
@@ -49,5 +52,27 @@ class PaymentSmsReceiver : BroadcastReceiver() {
             .putString("sales", salesJson(sales).toString())
             .putStringSet("processed_payment_sms", processed)
             .apply()
+    }
+
+    private fun parseCupAmount(raw: String): Double? {
+        var value = raw.replace(" ", "")
+        if (value.isBlank()) return null
+        val lastDot = value.lastIndexOf('.')
+        val lastComma = value.lastIndexOf(',')
+        val decimalIndex = maxOf(lastDot, lastComma)
+        if (lastDot >= 0 && lastComma >= 0) {
+            val decimalSeparator = value[decimalIndex]
+            val groupingSeparator = if (decimalSeparator == '.') ',' else '.'
+            value = value.replace(groupingSeparator.toString(), "")
+            if (decimalSeparator == ',') value = value.replace(',', '.')
+        } else if (decimalIndex >= 0) {
+            val decimals = value.length - decimalIndex - 1
+            if (decimals in 1..2) {
+                value = value.replace(',', '.')
+            } else {
+                value = value.replace(".", "").replace(",", "")
+            }
+        }
+        return value.toDoubleOrNull()?.takeIf { it > 0.0 }
     }
 }
