@@ -22,6 +22,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -50,12 +52,20 @@ data class SaleLine(val productId:String, val name:String, val quantity:Int, val
 data class Sale(val id:String, val date:Long, val lines:List<SaleLine>, val total:Double, val profit:Double, val payment:String, val note:String, val status:String = "Pagada")
 
 class MainActivity : ComponentActivity() {
+    private val dataRefresh = mutableIntStateOf(0)
+    override fun onResume() { super.onResume(); dataRefresh.intValue++ }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val prefs = getSharedPreferences("business_manager", MODE_PRIVATE)
         setContent {
             var products by remember { mutableStateOf(loadProducts(prefs.getString("products","[]") ?: "[]")) }
             var sales by remember { mutableStateOf(loadSales(prefs.getString("sales","[]") ?: "[]")) }
+            val refreshVersion = dataRefresh.intValue
+            LaunchedEffect(refreshVersion) {
+                products = loadProducts(prefs.getString("products","[]") ?: "[]")
+                sales = loadSales(prefs.getString("sales","[]") ?: "[]")
+            }
             var page by remember { mutableStateOf("Inicio") }
             var qrUri by remember { mutableStateOf(prefs.getString("payment_qr", null)) }
             var paymentName by remember { mutableStateOf(prefs.getString("payment_name", "") ?: "") }
