@@ -79,7 +79,7 @@ class MainActivity : ComponentActivity() {
                             onAdd={p->products=products+p;saveProducts()},
                             onUpdate={p->products=products.map{if(it.id==p.id)p else it};saveProducts()},
                             onDelete={id->products=products.filterNot{it.id==id};saveProducts()})
-                        "Ventas" -> SalesScreen(products,sales,qrUri,Modifier.padding(padding),onSave={sale,updated->sales=sales+sale;products=updated;saveSales();saveProducts()})
+                        "Ventas" -> SalesScreen(products,sales,qrUri,paymentName,Modifier.padding(padding),onSave={sale,updated->sales=sales+sale;products=updated;saveSales();saveProducts()})
                         else -> MoreScreen(products,sales,qrUri,paymentName,Modifier.padding(padding),
                             onRestore={p,s->products=p;sales=s;saveProducts();saveSales()},
                             onQr={uri->qrUri=uri;prefs.edit().putString("payment_qr",uri).apply()},
@@ -162,7 +162,7 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
     }},confirmButton={TextButton(onClick={onSave(Product(existing?.id?:UUID.randomUUID().toString(),name.trim(),p!!,b,s!!,category.trim()))},enabled=name.isNotBlank()&&p!=null&&p>=0&&b>=0&&s!=null&&s>=0){Text("Guardar")}},dismissButton={Row{if(existing!=null)TextButton(onClick={onDelete(existing)}){Text("Eliminar")};TextButton(onClick=onDismiss){Text("Cancelar")}}})
 }
 
-@Composable private fun SalesScreen(products:List<Product>,sales:List<Sale>,qrUri:String?,modifier:Modifier=Modifier,onSave:(Sale,List<Product>)->Unit){
+@Composable private fun SalesScreen(products:List<Product>,sales:List<Sale>,qrUri:String?,paymentName:String,modifier:Modifier=Modifier,onSave:(Sale,List<Product>)->Unit){
     val context= LocalContext.current
     val qrBitmap=remember(qrUri){runCatching{qrUri?.let{context.contentResolver.openInputStream(Uri.parse(it))?.use{stream->BitmapFactory.decodeStream(stream)?.asImageBitmap()}}}.getOrNull()}
     var cart by remember{mutableStateOf<Map<String,Int>>(emptyMap())};var payment by remember{mutableStateOf("Efectivo")};var note by remember{mutableStateOf("")};var detail by remember{mutableStateOf<Sale?>(null)};var tab by remember{mutableStateOf("Nueva venta")}
@@ -188,7 +188,7 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
                 Column(Modifier.padding(14.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
                     Text("Forma de pago",color=Navy,fontWeight=FontWeight.SemiBold)
                     Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){listOf("Efectivo","Transferencia","Otro").forEach{FilterChip(selected=payment==it,onClick={payment=it},label={Text(it)})}}
-                    if(payment=="Transferencia"){if(qrBitmap!=null)Image(qrBitmap,null,Modifier.fillMaxWidth().heightIn(max=170.dp),alignment=Alignment.Center);Text("Total a transferir: ${money(total)}. La venta quedará pendiente hasta que llegue el SMS de confirmación.",color=Muted,fontSize=12.sp)}
+                    if(payment=="Transferencia"){if(paymentName.isNotBlank())Text("Enviar a: $paymentName",color=Navy,fontWeight=FontWeight.SemiBold,fontSize=13.sp);if(qrBitmap!=null)Image(qrBitmap,null,Modifier.fillMaxWidth().heightIn(max=170.dp),alignment=Alignment.Center) else Text("No hay un QR configurado. Puedes añadirlo en Más → Datos de cobro.",color=Color(0xFFB45309),fontSize=12.sp);Text("Total a transferir: ${money(total)}. La venta quedará pendiente hasta que llegue el SMS de confirmación.",color=Muted,fontSize=12.sp)}
                     OutlinedTextField(note,{note=it},modifier=Modifier.fillMaxWidth(),label={Text("Nota (opcional)")},singleLine=true)
                     Row(verticalAlignment=Alignment.CenterVertically){Column(Modifier.weight(1f)){Text("Total",color=Muted);Text(money(total),fontSize=23.sp,fontWeight=FontWeight.Bold,color=Navy)};Button(onClick={
                         val lines=cart.mapNotNull{(id,q)->products.find{it.id==id}?.let{SaleLine(it.id,it.name,q,it.price,it.buyPrice)}}
