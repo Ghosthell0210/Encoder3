@@ -80,7 +80,7 @@ class MainActivity : ComponentActivity() {
                             onAdd={p->products=products+p;saveProducts()},
                             onUpdate={p->products=products.map{if(it.id==p.id)p else it};saveProducts()},
                             onDelete={id->products=products.filterNot{it.id==id};saveProducts()})
-                        "Ventas" -> SalesScreen(products,sales,qrUri,paymentName,Modifier.padding(padding),onSave={sale,updated->sales=sales+sale;products=updated;saveSales();saveProducts()},onMarkPaid={id->sales=sales.map{if(it.id==id)it.copy(status="Pagada")else it};saveSales()})
+                        "Ventas" -> SalesScreen(products,sales,qrUri,paymentName,Modifier.padding(padding),onSave={sale,updated->sales=sales+sale;products=updated;saveSales();saveProducts()},onMarkPaid={id->sales=sales.map{if(it.id==id)it.copy(status="Pagada")else it};saveSales()},onCancelSale={id->val sale=sales.find{it.id==id};if(sale!=null){products=products.map{p->val returned=sale.lines.filter{it.productId==p.id}.sumOf{it.quantity};if(returned>0)p.copy(stock=p.stock+returned)else p};sales=sales.map{if(it.id==id)it.copy(status="Cancelada")else it};saveProducts();saveSales()}})
                         else -> MoreScreen(products,sales,qrUri,paymentName,Modifier.padding(padding),
                             onRestore={p,s->products=p;sales=s;saveProducts();saveSales()},
                             onQr={uri->qrUri=uri;prefs.edit().putString("payment_qr",uri).apply()},
@@ -164,7 +164,7 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
     }},confirmButton={TextButton(onClick={onSave(Product(existing?.id?:UUID.randomUUID().toString(),name.trim(),p!!,b,s!!,category.trim()))},enabled=name.isNotBlank()&&p!=null&&p>=0&&b>=0&&s!=null&&s>=0){Text("Guardar")}},dismissButton={Row{if(existing!=null)TextButton(onClick={onDelete(existing)}){Text("Eliminar")};TextButton(onClick=onDismiss){Text("Cancelar")}}})
 }
 
-@Composable private fun SalesScreen(products:List<Product>,sales:List<Sale>,qrUri:String?,paymentName:String,modifier:Modifier=Modifier,onSave:(Sale,List<Product>)->Unit,onMarkPaid:(String)->Unit){
+@Composable private fun SalesScreen(products:List<Product>,sales:List<Sale>,qrUri:String?,paymentName:String,modifier:Modifier=Modifier,onSave:(Sale,List<Product>)->Unit,onMarkPaid:(String)->Unit,onCancelSale:(String)->Unit){
     val context= LocalContext.current
     val qrBitmap=remember(qrUri){runCatching{qrUri?.let{context.contentResolver.openInputStream(Uri.parse(it))?.use{stream->BitmapFactory.decodeStream(stream)?.asImageBitmap()}}}.getOrNull()}
     var cart by remember{mutableStateOf<Map<String,Int>>(emptyMap())};var payment by remember{mutableStateOf("Efectivo")};var note by remember{mutableStateOf("")};var detail by remember{mutableStateOf<Sale?>(null)};var tab by remember{mutableStateOf("Nueva venta")};var historySearch by remember{mutableStateOf("")};var historyFilter by remember{mutableStateOf("Todas")}
@@ -220,7 +220,7 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
         s.lines.forEach{l->Row{Text("${l.quantity} × ${l.name}",Modifier.weight(1f),color=Navy);Text(money(l.unitPrice*l.quantity),color=Navy)}}
         Divider();Row{Text("Total",Modifier.weight(1f),fontWeight=FontWeight.Bold);Text(money(s.total),fontWeight=FontWeight.Bold)}
         Text("Ganancia estimada: ${money(s.profit)}",color=Green);Text("Pago: ${s.payment} • ${s.status}",color=Muted);if(s.note.isNotBlank())Text("Nota: ${s.note}")
-    }},confirmButton={Row{if(s.status=="Pendiente de transferencia")TextButton(onClick={onMarkPaid(s.id);detail=null}){Text("Marcar pagada")};TextButton(onClick={detail=null}){Text("Cerrar")}}})}
+    }},confirmButton={Row{if(s.status=="Pendiente de transferencia"){TextButton(onClick={onMarkPaid(s.id);detail=null}){Text("Marcar pagada")};TextButton(onClick={onCancelSale(s.id);detail=null},colors=ButtonDefaults.textButtonColors(contentColor=Color(0xFFB42318))){Text("Cancelar venta")}};TextButton(onClick={detail=null}){Text("Cerrar")}}})}
 }
 
 @Composable private fun StatisticsScreen(products:List<Product>,sales:List<Sale>,modifier:Modifier=Modifier){
