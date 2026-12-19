@@ -75,6 +75,7 @@ class MainActivity : ComponentActivity() {
                 }) { padding ->
                     when(page) {
                         "Inicio" -> HomeScreen(products,sales,Modifier.padding(padding),{page="Productos"},{page="Ventas"})
+                        "Estadísticas" -> StatisticsScreen(products,sales,Modifier.padding(padding))
                         "Productos" -> ProductsScreen(products,Modifier.padding(padding),
                             onAdd={p->products=products+p;saveProducts()},
                             onUpdate={p->products=products.map{if(it.id==p.id)p else it};saveProducts()},
@@ -83,7 +84,7 @@ class MainActivity : ComponentActivity() {
                         else -> MoreScreen(products,sales,qrUri,paymentName,Modifier.padding(padding),
                             onRestore={p,s->products=p;sales=s;saveProducts();saveSales()},
                             onQr={uri->qrUri=uri;prefs.edit().putString("payment_qr",uri).apply()},
-                            onPaymentName={name->paymentName=name;prefs.edit().putString("payment_name",name).apply()},onSmsPermission={smsPermissionLauncher.launch(Manifest.permission.RECEIVE_SMS)},smsAllowed=smsAllowed)
+                            onPaymentName={name->paymentName=name;prefs.edit().putString("payment_name",name).apply()},onStatistics={page="Estadísticas"},onSmsPermission={smsPermissionLauncher.launch(Manifest.permission.RECEIVE_SMS)},smsAllowed=smsAllowed)
                     }
                 }
             }
@@ -216,7 +217,7 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
     }},confirmButton={TextButton(onClick={detail=null}){Text("Cerrar")}})}
 }
 
-@Composable private fun MoreScreen(products:List<Product>,sales:List<Sale>,qrUri:String?,paymentName:String,modifier:Modifier=Modifier,onRestore:(List<Product>,List<Sale>)->Unit,onQr:(String?)->Unit,onPaymentName:(String)->Unit,onSmsPermission:()->Unit,smsAllowed:Boolean){
+@Composable private fun MoreScreen(products:List<Product>,sales:List<Sale>,qrUri:String?,paymentName:String,modifier:Modifier=Modifier,onStatistics:()->Unit,onRestore:(List<Product>,List<Sale>)->Unit,onQr:(String?)->Unit,onPaymentName:(String)->Unit,onSmsPermission:()->Unit,smsAllowed:Boolean){
     val context= LocalContext.current;var message by remember{mutableStateOf<String?>(null)}
     val createBackup=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")){uri->
         if(uri!=null)runCatching{val root=JSONObject().put("format","business_manager_backup").put("version",2).put("products",productsJson(products)).put("sales",salesJson(sales));context.contentResolver.openOutputStream(uri)?.use{it.write(root.toString(2).toByteArray())}?:error("No se pudo guardar")}.onSuccess{message="Copia creada correctamente."}.onFailure{message="Error: ${it.message}"}}
@@ -241,7 +242,7 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
         item{InfoCard(Icons.Default.LocalShipping,"Proveedores","Módulo pendiente de desarrollo")}
         item{InfoCard(Icons.Default.ReceiptLong,"Gastos","Módulo pendiente de desarrollo")}
         item{InfoCard(Icons.Default.Handyman,"Servicios y encargos","Módulo pendiente de desarrollo")}
-        item{InfoCard(Icons.Default.QueryStats,"Estadísticas","Resumen de ventas: ${sales.size} operaciones • ${products.size} productos")}
+        item{Card(Modifier.fillMaxWidth().clickable{onStatistics()},colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(15.dp)){Row(Modifier.padding(15.dp),verticalAlignment=Alignment.CenterVertically){Icon(Icons.Default.QueryStats,null,tint=Blue);Spacer(Modifier.width(12.dp));Column(Modifier.weight(1f)){Text("Estadísticas",color=Navy,fontWeight=FontWeight.SemiBold);Text("Ingresos, ganancias, pagos pendientes y productos más vendidos",color=Muted,fontSize=12.sp)};Icon(Icons.Default.ChevronRight,null,tint=Muted)}}}
         item{SectionTitle("Tus datos")}
         item{Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(16.dp)){Column(Modifier.padding(15.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
             Row(verticalAlignment=Alignment.CenterVertically){Icon(Icons.Default.Backup,null,tint=Blue);Spacer(Modifier.width(10.dp));Column{Text("Copias de seguridad",fontWeight=FontWeight.SemiBold,color=Navy);Text("Exporta o restaura productos e historial",fontSize=12.sp,color=Muted)}}
