@@ -217,6 +217,41 @@ private fun dateText(ms:Long)=SimpleDateFormat("dd/MM/yyyy • HH:mm",Locale.get
     }},confirmButton={TextButton(onClick={detail=null}){Text("Cerrar")}})}
 }
 
+@Composable private fun StatisticsScreen(products:List<Product>,sales:List<Sale>,modifier:Modifier=Modifier){
+    val now=System.currentTimeMillis()
+    val todayStart=remember(now){java.util.Calendar.getInstance().apply{timeInMillis=now;set(java.util.Calendar.HOUR_OF_DAY,0);set(java.util.Calendar.MINUTE,0);set(java.util.Calendar.SECOND,0);set(java.util.Calendar.MILLISECOND,0)}.timeInMillis}
+    val monthStart=remember(now){java.util.Calendar.getInstance().apply{timeInMillis=now;set(java.util.Calendar.DAY_OF_MONTH,1);set(java.util.Calendar.HOUR_OF_DAY,0);set(java.util.Calendar.MINUTE,0);set(java.util.Calendar.SECOND,0);set(java.util.Calendar.MILLISECOND,0)}.timeInMillis}
+    val paid=sales.filter{it.status=="Pagada"||it.status=="Cobrado por SMS"}
+    val pending=sales.filter{it.status=="Pendiente de transferencia"}
+    val today=paid.filter{it.date>=todayStart}
+    val month=paid.filter{it.date>=monthStart}
+    val best=paid.flatMap{it.lines}.groupBy{it.name}.mapValues{entry->entry.value.sumOf{it.quantity}}.entries.sortedByDescending{it.value}.take(5)
+    LazyColumn(modifier.fillMaxSize().padding(horizontal=18.dp),contentPadding=PaddingValues(top=24.dp,bottom=28.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+        item{PageHeader("Estadísticas","Resumen del rendimiento de tu negocio")}
+        item{Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){StatCard("Ingresos cobrados",money(paid.sumOf{it.total}),Icons.Default.AccountBalance,Modifier.weight(1f));StatCard("Ganancia estimada",money(paid.sumOf{it.profit}),Icons.Default.TrendingUp,Modifier.weight(1f))}}
+        item{Row(horizontalArrangement=Arrangement.spacedBy(10.dp)){StatCard("Hoy",money(today.sumOf{it.total}),Icons.Default.Today,Modifier.weight(1f));StatCard("Este mes",money(month.sumOf{it.total}),Icons.Default.CalendarMonth,Modifier.weight(1f))}}
+        item{Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(16.dp)){Column(Modifier.fillMaxWidth().padding(15.dp),verticalArrangement=Arrangement.spacedBy(7.dp)){
+            Text("Estado de las ventas",color=Navy,fontWeight=FontWeight.SemiBold)
+            Row(verticalAlignment=Alignment.CenterVertically){Text("Ventas cobradas",Modifier.weight(1f),color=Muted);Text(paid.size.toString(),color=Green,fontWeight=FontWeight.Bold)}
+            Row(verticalAlignment=Alignment.CenterVertically){Text("Transferencias pendientes",Modifier.weight(1f),color=Muted);Text(pending.size.toString(),color=Color(0xFFB45309),fontWeight=FontWeight.Bold)}
+            Row(verticalAlignment=Alignment.CenterVertically){Text("Importe pendiente",Modifier.weight(1f),color=Muted);Text(money(pending.sumOf{it.total}),color=Color(0xFFB45309),fontWeight=FontWeight.Bold)}
+            Row(verticalAlignment=Alignment.CenterVertically){Text("Ventas registradas",Modifier.weight(1f),color=Muted);Text(sales.size.toString(),color=Navy,fontWeight=FontWeight.Bold)}
+        }}}
+        item{Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(16.dp)){Column(Modifier.fillMaxWidth().padding(15.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+            Text("Productos más vendidos",color=Navy,fontWeight=FontWeight.SemiBold)
+            if(best.isEmpty())Text("Todavía no hay ventas cobradas.",color=Muted,fontSize=12.sp)
+            else best.forEachIndexed{index,entry->Row(verticalAlignment=Alignment.CenterVertically){Text("${index+1}. ${entry.key}",Modifier.weight(1f),color=Navy);Text("${entry.value} uds.",color=Blue,fontWeight=FontWeight.SemiBold)}}
+        }}}
+        item{Card(colors=CardDefaults.cardColors(containerColor=Color.White),shape=RoundedCornerShape(16.dp)){Column(Modifier.fillMaxWidth().padding(15.dp),verticalArrangement=Arrangement.spacedBy(7.dp)){
+            Text("Inventario",color=Navy,fontWeight=FontWeight.SemiBold)
+            Row{Text("Productos registrados",Modifier.weight(1f),color=Muted);Text(products.size.toString(),color=Navy,fontWeight=FontWeight.Bold)}
+            Row{Text("Unidades disponibles",Modifier.weight(1f),color=Muted);Text(products.sumOf{it.stock}.toString(),color=Navy,fontWeight=FontWeight.Bold)}
+            Row{Text("Productos con poco stock (3 o menos)",Modifier.weight(1f),color=Muted);Text(products.count{it.stock<=3}.toString(),color=if(products.any{it.stock<=3})Color(0xFFB45309) else Green,fontWeight=FontWeight.Bold)}
+        }}}
+        item{Text("Las ganancias son estimadas y dependen de que hayas introducido el precio de compra de cada producto.",color=Muted,fontSize=11.sp)}
+    }
+}
+
 @Composable private fun MoreScreen(products:List<Product>,sales:List<Sale>,qrUri:String?,paymentName:String,modifier:Modifier=Modifier,onStatistics:()->Unit,onRestore:(List<Product>,List<Sale>)->Unit,onQr:(String?)->Unit,onPaymentName:(String)->Unit,onSmsPermission:()->Unit,smsAllowed:Boolean){
     val context= LocalContext.current;var message by remember{mutableStateOf<String?>(null)}
     val createBackup=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")){uri->
